@@ -44,3 +44,6 @@ application-secret.yml
 ### Local backups ###
 *.backup
 *.dump
+
+# Controlled traffic-generator outputs
+experiments/traffic-generator/artifacts/
