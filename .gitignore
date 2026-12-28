@@ -49,3 +49,4 @@ application-secret.yml
 experiments/traffic-generator/artifacts/
 experiments/dataset_collection/pilot-metadata/
 experiments/dataset_collection/pilot-output/
+experiments/dataset_collection/main-collection*/

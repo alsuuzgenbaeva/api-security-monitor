@@ -82,11 +82,18 @@ def smoke_runs(*, seed: int = 20261228) -> tuple[PilotRun, ...]:
     )
 
 
-def replacement_runs(selected_scenarios: tuple[str, ...], *, seed: int = 20261228) -> tuple[PilotRun, ...]:
+def replacement_runs(
+    selected_scenarios: tuple[str, ...], *, seed: int = 20261228,
+    run_group_ids: tuple[str, ...] = (), run_seeds: tuple[int, ...] = (),
+) -> tuple[PilotRun, ...]:
     if not selected_scenarios:
         raise ValueError("At least one replacement scenario is required")
     if len(set(selected_scenarios)) != len(selected_scenarios):
         raise ValueError("Replacement scenarios must be unique")
+    if run_group_ids and len(run_group_ids) != len(selected_scenarios):
+        raise ValueError("run-group ID count must match the selected scenarios")
+    if run_seeds and len(run_seeds) != len(selected_scenarios):
+        raise ValueError("run seed count must match the selected scenarios")
     unknown = set(selected_scenarios) - set(scenario_ids())
     if unknown:
         raise ValueError(f"Unknown replacement scenario: {sorted(unknown)[0]}")
@@ -94,8 +101,9 @@ def replacement_runs(selected_scenarios: tuple[str, ...], *, seed: int = 2026122
         PilotRun(
             index=index,
             scenario_id=scenario_id,
-            seed=seed + index,
-            run_group_id=f"replacement-{index + 1:02d}-{uuid.uuid4()}",
+            run_group_id=(run_group_ids[index] if run_group_ids
+                          else f"replacement-{index + 1:02d}-{uuid.uuid4()}"),
+            seed=run_seeds[index] if run_seeds else seed + index,
         )
         for index, scenario_id in enumerate(selected_scenarios)
     )
@@ -193,6 +201,8 @@ def collect_pilot(
     credentials: Credentials | None = None,
     smoke_test: bool = False,
     replacement_scenarios: tuple[str, ...] | None = None,
+    replacement_run_group_ids: tuple[str, ...] = (),
+    replacement_seeds: tuple[int, ...] = (),
 ) -> list[dict[str, Any]]:
     ensure_loopback_target(target)
     if smoke_test:
@@ -204,7 +214,10 @@ def collect_pilot(
     elif replacement_scenarios:
         if runs != len(replacement_scenarios):
             raise ValueError("replacement run count must match the selected scenarios")
-        run_specs = replacement_runs(replacement_scenarios, seed=seed)
+        run_specs = replacement_runs(
+            replacement_scenarios, seed=seed,
+            run_group_ids=replacement_run_group_ids, run_seeds=replacement_seeds,
+        )
     else:
         run_specs = pilot_runs(runs, seed=seed)
     if duration_seconds < WINDOW_SECONDS or duration_seconds % WINDOW_SECONDS != 0:

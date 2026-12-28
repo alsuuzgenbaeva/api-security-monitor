@@ -35,6 +35,15 @@ class DatasetPipelineTests(unittest.TestCase):
         )
         self.assertEqual(3, len({run.run_group_id for run in runs}))
 
+    def test_replacement_runs_accept_explicit_distinct_ids_and_seeds(self) -> None:
+        runs = replacement_runs(
+            ("normal", "abnormal_error_rate"),
+            run_group_ids=("replacement-a", "replacement-b"),
+            run_seeds=(9001, 9002),
+        )
+        self.assertEqual(("replacement-a", "replacement-b"), tuple(run.run_group_id for run in runs))
+        self.assertEqual((9001, 9002), tuple(run.seed for run in runs))
+
     def test_only_loopback_origin_is_accepted(self) -> None:
         ensure_loopback_target("http://127.0.0.1:18080")
         with self.assertRaises(ValueError):

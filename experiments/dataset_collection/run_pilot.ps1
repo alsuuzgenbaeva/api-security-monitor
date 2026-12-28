@@ -5,12 +5,32 @@ param(
     [string]$Output = "experiments/dataset_collection/pilot-output",
     [switch]$SmokeTest,
     [string[]]$ScenarioIds,
+    [string[]]$RunGroupIds,
+    [int]$Seed = 20261228,
     [int]$DurationSeconds = 300
 )
 
 $ErrorActionPreference = "Stop"
 $repo = (Resolve-Path (Join-Path $PSScriptRoot "../..")).Path
 Set-Location $repo
+
+# A Windows PowerShell -File invocation cannot bind the same array parameter
+# more than once. The orchestrator passes one comma-delimited value per list;
+# normalize it here while retaining support for direct array calls.
+$ScenarioIds = @(
+    foreach ($value in @($ScenarioIds)) {
+        foreach ($item in ($value -split ",")) {
+            if (-not [string]::IsNullOrWhiteSpace($item)) { $item.Trim() }
+        }
+    }
+)
+$RunGroupIds = @(
+    foreach ($value in @($RunGroupIds)) {
+        foreach ($item in ($value -split ",")) {
+            if (-not [string]::IsNullOrWhiteSpace($item)) { $item.Trim() }
+        }
+    }
+)
 
 foreach ($name in @("DB_PASSWORD", "MONITOR_ADMIN_USERNAME", "MONITOR_ADMIN_PASSWORD",
         "TRAFFIC_ADMIN_USERNAME", "TRAFFIC_ADMIN_PASSWORD")) {
@@ -45,6 +65,12 @@ foreach ($path in @($metadataPath, $outputPath)) {
 $hasScenarioSelection = $null -ne $ScenarioIds -and $ScenarioIds.Count -gt 0
 if ($SmokeTest -and $hasScenarioSelection) {
     throw "SmokeTest and ScenarioIds are mutually exclusive."
+}
+if ($RunGroupIds -and (-not $hasScenarioSelection -or $RunGroupIds.Count -ne $ScenarioIds.Count)) {
+    throw "RunGroupIds must match the selected scenario count."
+}
+if ($RunGroupIds -and (($RunGroupIds | Select-Object -Unique).Count -ne $RunGroupIds.Count)) {
+    throw "RunGroupIds must be unique."
 }
 if ($DurationSeconds -lt 60 -or $DurationSeconds % 60 -ne 0) {
     throw "DurationSeconds must be a positive whole number of 60-second windows."
@@ -212,12 +238,21 @@ try {
         "--target", $Target,
         "--output", $metadataPath,
         "--runs", $runCount,
-        "--duration-seconds", $durationSeconds
+        "--duration-seconds", $durationSeconds,
+        "--seed", $Seed
     )
     if ($SmokeTest) { $collectionArguments += "--smoke-test" }
     if ($hasScenarioSelection) {
         foreach ($scenarioId in $ScenarioIds) {
             $collectionArguments += @("--scenario-id", $scenarioId)
+        }
+    }
+    if ($RunGroupIds) {
+        foreach ($runGroupId in $RunGroupIds) {
+            $collectionArguments += @("--run-group-id", $runGroupId)
+        }
+        foreach ($runSeed in ($Seed..($Seed + $RunGroupIds.Count - 1))) {
+            $collectionArguments += @("--run-seed", $runSeed)
         }
     }
     & py -3.14 -B @collectionArguments
