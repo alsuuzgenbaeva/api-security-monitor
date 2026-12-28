@@ -1,5 +1,6 @@
 package com.apisecurity.monitor.requestlog.repository;
 
+import com.apisecurity.monitor.ml.feature.RequestFeatureInput;
 import com.apisecurity.monitor.requestlog.model.ApiRequestLog;
 import com.apisecurity.monitor.requestlog.model.RequestLogData;
 import org.junit.jupiter.api.Test;
@@ -56,14 +57,75 @@ class ApiRequestLogRepositoryPostgresIT {
         assertThat(errorStatistics.getServerErrorCount()).isEqualTo(1);
     }
 
+    @Test
+    void projectsOneClientUsingHalfOpenBoundsTimestampPrecisionAndDeterministicTieOrder() {
+        ApiRequestLog atStart = log(WINDOW_START, CLIENT_IP, "GET", "/start", 200, 10);
+        ApiRequestLog precise = log(
+                WINDOW_START.plusNanos(123_456_000), CLIENT_IP, "POST", "/precise", 404, 20);
+        ApiRequestLog firstAtSameTime = log(
+                WINDOW_START.plusSeconds(1), CLIENT_IP, "GET", "/same/first", 201, 30);
+        ApiRequestLog secondAtSameTime = log(
+                WINDOW_START.plusSeconds(1), CLIENT_IP, "GET", "/same/second", 500, 40);
+        ApiRequestLog atEnd = log(WINDOW_END, CLIENT_IP, "GET", "/excluded/end", 200, 50);
+        ApiRequestLog beforeStart = log(
+                WINDOW_START.minusNanos(1_000), CLIENT_IP, "GET", "/excluded/before", 200, 60);
+        ApiRequestLog otherClient = log(
+                WINDOW_START.plusMillis(500), "192.0.2.11", "GET", "/excluded/client", 200, 70);
+        repository.saveAllAndFlush(List.of(
+                atStart,
+                precise,
+                firstAtSameTime,
+                secondAtSameTime,
+                atEnd,
+                beforeStart,
+                otherClient
+        ));
+
+        List<RequestFeatureInput> inputs = repository.findFeatureInputsForClientWindow(
+                CLIENT_IP, WINDOW_START, WINDOW_END);
+
+        assertThat(inputs).extracting(RequestFeatureInput::requestLogId)
+                .containsExactly(
+                        atStart.getId(),
+                        precise.getId(),
+                        firstAtSameTime.getId(),
+                        secondAtSameTime.getId());
+        assertThat(inputs).extracting(RequestFeatureInput::requestedAt)
+                .containsExactly(
+                        WINDOW_START,
+                        WINDOW_START.plusNanos(123_456_000),
+                        WINDOW_START.plusSeconds(1),
+                        WINDOW_START.plusSeconds(1));
+        assertThat(inputs.get(1)).isEqualTo(new RequestFeatureInput(
+                precise.getId(),
+                WINDOW_START.plusNanos(123_456_000),
+                CLIENT_IP,
+                "POST",
+                "/precise",
+                404,
+                20L
+        ));
+    }
+
     private ApiRequestLog log(Instant requestedAt, String clientIp, String path, int status) {
+        return log(requestedAt, clientIp, "GET", path, status, 1);
+    }
+
+    private ApiRequestLog log(
+            Instant requestedAt,
+            String clientIp,
+            String method,
+            String path,
+            int status,
+            long durationMs
+    ) {
         return new ApiRequestLog(new RequestLogData(
                 requestedAt,
                 clientIp,
-                "GET",
+                method,
                 path,
                 status,
-                1
+                durationMs
         ));
     }
 }

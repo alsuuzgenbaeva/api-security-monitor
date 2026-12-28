@@ -1,13 +1,37 @@
 package com.apisecurity.monitor.requestlog.repository;
 
+import com.apisecurity.monitor.ml.feature.RequestFeatureInput;
 import com.apisecurity.monitor.requestlog.model.ApiRequestLog;
 import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
 
 import java.time.Instant;
+import java.util.List;
 
 public interface ApiRequestLogRepository extends JpaRepository<ApiRequestLog, Long> {
+
+    @Query("""
+            select new com.apisecurity.monitor.ml.feature.RequestFeatureInput(
+                requestLog.id,
+                requestLog.requestedAt,
+                requestLog.clientIp,
+                requestLog.httpMethod,
+                requestLog.requestPath,
+                requestLog.responseStatus,
+                requestLog.durationMs
+            )
+            from ApiRequestLog requestLog
+            where requestLog.clientIp = :clientIp
+              and requestLog.requestedAt >= :windowStart
+              and requestLog.requestedAt < :windowEnd
+            order by requestLog.requestedAt asc, requestLog.id asc
+            """)
+    List<RequestFeatureInput> findFeatureInputsForClientWindow(
+            @Param("clientIp") String clientIp,
+            @Param("windowStart") Instant windowStart,
+            @Param("windowEnd") Instant windowEnd
+    );
 
     long countByClientIpAndRequestedAtGreaterThanEqual(String clientIp, Instant windowStart);
 
