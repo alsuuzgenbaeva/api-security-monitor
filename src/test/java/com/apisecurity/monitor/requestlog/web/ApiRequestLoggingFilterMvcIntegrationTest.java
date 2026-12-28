@@ -19,6 +19,7 @@ import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
+import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 
@@ -30,7 +31,9 @@ import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.user;
+import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.csrf;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 @WebMvcTest(controllers = ApiRequestLoggingFilterMvcIntegrationTest.PathTestController.class)
@@ -123,6 +126,19 @@ class ApiRequestLoggingFilterMvcIntegrationTest {
     }
 
     @Test
+    void authenticatedPostWithCsrfIsPersistedAsOneMeasuredRequest() throws Exception {
+        mockMvc.perform(post("/mvc-path-test/items/submit")
+                        .with(user("admin").roles("ADMIN"))
+                        .with(csrf()))
+                .andExpect(status().isOk());
+
+        RequestLogData logged = captureLoggedRequests(1).getFirst();
+        assertThat(logged.httpMethod()).isEqualTo("POST");
+        assertThat(logged.responseStatus()).isEqualTo(200);
+        assertThat(logged.requestPath()).isEqualTo("/mvc-path-test/items/submit");
+    }
+
+    @Test
     void suspiciousMissingResourcePathRemainsRedacted() throws Exception {
         mockMvc.perform(get(URI.create(
                                 "/mvc-path-test/1%20UNION%20SELECT%20secret%20FROM%20users"))
@@ -152,6 +168,11 @@ class ApiRequestLoggingFilterMvcIntegrationTest {
         @GetMapping("/{itemId}/not-found")
         ResponseEntity<Void> notFound(@PathVariable String itemId) {
             return ResponseEntity.notFound().build();
+        }
+
+        @PostMapping("/submit")
+        String submit() {
+            return "accepted";
         }
     }
 }

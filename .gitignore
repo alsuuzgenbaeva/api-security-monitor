@@ -47,3 +47,5 @@ application-secret.yml
 
 # Controlled traffic-generator outputs
 experiments/traffic-generator/artifacts/
+experiments/dataset_collection/pilot-metadata/
+experiments/dataset_collection/pilot-output/

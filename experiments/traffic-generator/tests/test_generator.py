@@ -25,6 +25,8 @@ from traffic_generator.target import LocalTarget, TargetSecurityError
 class LocalTestHandler(http.server.BaseHTTPRequestHandler):
     login_attempts = 0
     protected_requests = 0
+    forbidden_requests = 0
+    csrf_token = "test-token"
 
     def log_message(self, _format, *_args):
         return
@@ -51,7 +53,9 @@ class LocalTestHandler(http.server.BaseHTTPRequestHandler):
             else:
                 self._send(200, b"protected")
         elif self.path == "/login":
-            self._send(200, b'<form><input name="_csrf" type="hidden" value="test-token"></form>')
+            self._send(200, (
+                f'<form><input name="_csrf" type="hidden" value="{type(self).csrf_token}"></form>'
+            ).encode())
         elif self.path == "/external":
             self._send(302, headers={"Location": "http://example.com/outside"})
         else:
@@ -70,12 +74,16 @@ class LocalTestHandler(http.server.BaseHTTPRequestHandler):
             type(self).login_attempts += 1
             form = parse_qs(body)
             if (form.get("username") == ["admin"] and form.get("password") == ["secret"]
-                    and form.get("_csrf") == ["test-token"]):
+                    and form.get("_csrf") == [type(self).csrf_token]):
+                type(self).csrf_token = "rotated-after-login"
                 self._send(302, headers={"Set-Cookie": "session=ok; Path=/", "Location": "/protected"})
             else:
                 self._send(403)
+        elif self.path == "/forbidden" and "session=ok" in self.headers.get("Cookie", ""):
+            type(self).forbidden_requests += 1
+            self._send(403)
         elif self.path == "/protected" and "session=ok" in self.headers.get("Cookie", ""):
-            if self.headers.get("X-CSRF-TOKEN") == "test-token":
+            if self.headers.get("X-CSRF-TOKEN") == type(self).csrf_token:
                 self._send(200, b"posted")
             else:
                 self._send(403)
@@ -87,6 +95,8 @@ class LocalServer:
     def __enter__(self):
         LocalTestHandler.login_attempts = 0
         LocalTestHandler.protected_requests = 0
+        LocalTestHandler.forbidden_requests = 0
+        LocalTestHandler.csrf_token = "test-token"
         self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), LocalTestHandler)
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
@@ -113,6 +123,18 @@ class GeneratorTests(unittest.TestCase):
         self.assertEqual(first, second)
         self.assertNotEqual(first.requests, third.requests)
         self.assertEqual(first.ground_truth_label, "anomalous")
+
+    def test_aligned_burst_scenarios_cover_every_canonical_window(self):
+        for scenario_id in ("benign_burst", "combined_behavioral_anomalies"):
+            with self.subTest(scenario_id=scenario_id):
+                plan = build_scenario(scenario_id, seed=20261228,
+                                      duration_seconds=300, request_count=300)
+                counts = [
+                    sum(index * 60 <= request.scheduled_offset_seconds < (index + 1) * 60
+                        for request in plan.requests)
+                    for index in range(5)
+                ]
+                self.assertTrue(all(count > 0 for count in counts), counts)
 
     def test_scenarios_use_request_logging_paths(self):
         excluded_paths = {
@@ -222,6 +244,24 @@ class GeneratorTests(unittest.TestCase):
             self.assertGreaterEqual(LocalTestHandler.login_attempts, 1)
             posted = client.request(RequestSpec(2, 0, "POST", "/protected", b"{}", "application/json"))
             self.assertEqual(posted.status, 200)
+            client.close()
+
+    def test_successful_login_refreshes_rotated_csrf_token_for_post(self):
+        with LocalServer() as origin:
+            client = HttpClient(LocalTarget(origin), 1, Credentials("admin", "secret"))
+            response = client.request(RequestSpec(1, 0, "POST", "/protected", b"{}", "application/json"))
+            self.assertEqual(response.status, 200)
+            self.assertEqual(client._csrf_token, "rotated-after-login")
+            self.assertEqual(LocalTestHandler.login_attempts, 1)
+            client.close()
+
+    def test_legitimate_forbidden_response_is_not_retried_or_duplicated(self):
+        with LocalServer() as origin:
+            client = HttpClient(LocalTarget(origin), 1, Credentials("admin", "secret"))
+            response = client.request(RequestSpec(1, 0, "POST", "/forbidden", b"{}", "application/json"))
+            self.assertEqual(response.status, 403)
+            self.assertEqual(LocalTestHandler.forbidden_requests, 1)
+            self.assertEqual(LocalTestHandler.login_attempts, 1)
             client.close()
 
     def test_external_redirect_is_rejected(self):

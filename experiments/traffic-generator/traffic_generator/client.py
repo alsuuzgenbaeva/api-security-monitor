@@ -70,17 +70,7 @@ class HttpClient:
         if self.credentials is None:
             raise AuthenticationError("A protected endpoint requires credentials")
         login_url = self.target.url_for("/login")
-        try:
-            self._authentication_request_count += 1
-            login_request = urllib.request.Request(login_url, method="GET")
-            with self._opener.open(login_request, timeout=self._remaining_timeout(deadline)) as response:
-                body = response.read(64 * 1024).decode("utf-8", errors="replace")
-                token_match = self._csrf_pattern.search(body)
-                token = token_match.group(1) if token_match else None
-        except (urllib.error.URLError, OSError) as exc:
-            raise AuthenticationError(f"Unable to load the local login form: {type(exc).__name__}") from exc
-        if not token:
-            raise AuthenticationError("The local login form did not expose a CSRF token")
+        token = self._load_login_csrf_token(login_url, deadline)
 
         form = urlencode({"username": self.credentials.username, "password": self.credentials.password, "_csrf": token})
         request = urllib.request.Request(
@@ -101,12 +91,36 @@ class HttpClient:
             raise AuthenticationError(f"Login failed with HTTP {exc.code}") from exc
         except (urllib.error.URLError, OSError) as exc:
             raise AuthenticationError(f"Unable to submit the local login form: {type(exc).__name__}") from exc
-        self._csrf_token = token
+
+        # Spring Security rotates the session CSRF token after successful
+        # authentication. The token in the submitted login form is therefore
+        # no longer valid for the first protected POST. Re-read the generated
+        # login page in the authenticated session instead of reusing it.
+        self._csrf_token = self._load_login_csrf_token(login_url, deadline)
         self._authenticated = True
+        return self._csrf_token
+
+    def _load_login_csrf_token(self, login_url: str, deadline: float) -> str:
+        try:
+            self._authentication_request_count += 1
+            login_request = urllib.request.Request(login_url, method="GET")
+            with self._opener.open(login_request, timeout=self._remaining_timeout(deadline)) as response:
+                body = response.read(64 * 1024).decode("utf-8", errors="replace")
+                token_match = self._csrf_pattern.search(body)
+                token = token_match.group(1) if token_match else None
+        except (urllib.error.URLError, OSError) as exc:
+            raise AuthenticationError(f"Unable to load the local login form: {type(exc).__name__}") from exc
+        if not token:
+            raise AuthenticationError("The local login form did not expose a CSRF token")
         return token
 
     def _looks_like_login(self, response: HttpResponse) -> bool:
-        return response.url.rstrip("/").endswith("/login") or response.status in {401, 403}
+        # A protected request can legitimately return 401/403 (for example, a
+        # CSRF rejection or an authorization failure). Retrying those responses
+        # creates a second server-side request-log record for one measured
+        # scenario request. Form-login redirects are the unambiguous signal that
+        # this client needs to authenticate and retry.
+        return response.url.rstrip("/").endswith("/login")
 
     def _open(self, spec: RequestSpec, csrf_token: str | None, deadline: float) -> HttpResponse:
         headers: dict[str, str] = {}

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import random
 import string
 from collections.abc import Callable
@@ -22,6 +23,28 @@ def _offsets(rng: random.Random, count: int, duration: float, mode: str) -> list
         values = [min(latest, rng.random() ** 2 * duration) for _ in range(count)]
     else:
         values = [rng.uniform(0.0, latest) for _ in range(count)]
+
+    # Aligned dataset runs must have a non-empty request set in every canonical
+    # 60-second window. Preserve the selected timing distribution while moving
+    # only one overrepresented request into each missing window.
+    window_count = int(round(duration / 60.0)) if duration >= 60.0 else 0
+    if window_count > 1 and math.isclose(duration / 60.0, window_count):
+        if count < window_count:
+            raise ValueError("An aligned scenario needs at least one request per 60-second window")
+        for window_index in range(window_count):
+            window_start = window_index * 60.0
+            window_end = min(duration, window_start + 60.0)
+            if any(window_start <= value < window_end for value in values):
+                continue
+            donor_index = next(
+                index for index, value in enumerate(values)
+                if sum(
+                    math.floor(value / 60.0) * 60.0 <= candidate
+                    < min(duration, math.floor(value / 60.0) * 60.0 + 60.0)
+                    for candidate in values
+                ) > 1
+            )
+            values[donor_index] = min(window_end - 0.001, window_start + 0.5)
     return sorted(values)
 
 
