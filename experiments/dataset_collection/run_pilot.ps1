@@ -6,6 +6,7 @@ param(
     [switch]$SmokeTest,
     [string[]]$ScenarioIds,
     [string[]]$RunGroupIds,
+    [string]$RunSeeds,
     [int]$Seed = 20261228,
     [int]$DurationSeconds = 300
 )
@@ -28,6 +29,13 @@ $RunGroupIds = @(
     foreach ($value in @($RunGroupIds)) {
         foreach ($item in ($value -split ",")) {
             if (-not [string]::IsNullOrWhiteSpace($item)) { $item.Trim() }
+        }
+    }
+)
+$normalizedRunSeeds = @(
+    foreach ($value in @($RunSeeds)) {
+        foreach ($item in ($value -split ",")) {
+            if (-not [string]::IsNullOrWhiteSpace($item)) { [int]$item.Trim() }
         }
     }
 )
@@ -251,10 +259,18 @@ try {
         foreach ($runGroupId in $RunGroupIds) {
             $collectionArguments += @("--run-group-id", $runGroupId)
         }
-        foreach ($runSeed in ($Seed..($Seed + $RunGroupIds.Count - 1))) {
+        $effectiveRunSeeds = if ($normalizedRunSeeds.Count -gt 0) {
+            if ($normalizedRunSeeds.Count -ne $RunGroupIds.Count) {
+                throw "RunSeeds must match the selected run-group count."
+            }
+            $normalizedRunSeeds
+        } else {
+            @($Seed..($Seed + $RunGroupIds.Count - 1))
+        }
+        foreach ($runSeed in $effectiveRunSeeds) {
             $collectionArguments += @("--run-seed", $runSeed)
         }
-    }
+}
     & py -3.14 -B @collectionArguments
     if ($LASTEXITCODE -ne 0) { throw "Traffic collection failed; preserving the temporary database and metadata." }
 

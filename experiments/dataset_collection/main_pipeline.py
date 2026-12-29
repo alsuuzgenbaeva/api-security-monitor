@@ -155,6 +155,8 @@ def new_checkpoint(plan: dict[str, Any]) -> dict[str, Any]:
         "failed_batches": [],
         "valid_window_count": 0,
         "accepted_run_groups": [],
+        "accepted_plan_groups": [],
+        "accepted_artifacts": [],
     }
 
 
@@ -176,21 +178,93 @@ def validate_checkpoint(checkpoint: dict[str, Any], plan: dict[str, Any]) -> Non
     groups = checkpoint.get("accepted_run_groups", [])
     if len(groups) != len(set(groups)):
         raise ValueError("checkpoint contains duplicate accepted run groups")
-    expected_windows = sum(
-        batch["planned_windows"]
-        for batch in plan["batches"]
-        if batch["batch_id"] in completed_ids
-    )
+    plan_groups = {
+        run["run_group_id"] for batch in plan["batches"] for run in batch["run_groups"]
+    }
+    accepted_plan_groups = checkpoint.get("accepted_plan_groups")
+    if accepted_plan_groups is None:
+        accepted_plan_groups = [group for group in groups if group in plan_groups]
+    if len(accepted_plan_groups) != len(set(accepted_plan_groups)):
+        raise ValueError("checkpoint contains duplicate accepted plan run groups")
+    if not set(accepted_plan_groups) <= plan_groups:
+        raise ValueError("checkpoint contains an unknown accepted plan run group")
+
+    artifacts = checkpoint.get("accepted_artifacts")
+    if artifacts is None or (not artifacts and checkpoint.get("completed_batches")):
+        artifacts = [
+            {
+                "batch_id": item["batch_id"],
+                "output_directory": item.get("output_directory"),
+                "valid_windows": item.get("valid_windows", 0),
+                "run_groups": item.get("run_groups", []),
+                "plan_run_groups": item.get("run_groups", []),
+            }
+            for item in checkpoint.get("completed_batches", [])
+        ]
+    artifact_groups: list[str] = []
+    artifact_plan_groups: list[str] = []
+    expected_windows = 0
+    for artifact in artifacts:
+        actual_groups = artifact.get("run_groups", [])
+        logical_groups = artifact.get("plan_run_groups", actual_groups)
+        if len(actual_groups) != len(logical_groups):
+            raise ValueError("checkpoint artifact run-group mappings do not correspond")
+        artifact_groups.extend(actual_groups)
+        artifact_plan_groups.extend(logical_groups)
+        expected_windows += int(artifact.get("valid_windows", 0))
+    # Keep accepting the small pre-recovery test/legacy shape that recorded
+    # only a completed batch and its accepted groups.  Real completed entries
+    # include artifact paths and group identities; this fallback does not relax
+    # duplicate checks for the new artifact form.
+    if not artifact_groups and groups and checkpoint.get("completed_batches"):
+        artifact_groups = list(groups)
+        artifact_plan_groups = list(accepted_plan_groups)
+        expected_windows = sum(
+            int(item.get("valid_windows", 0)) for item in checkpoint["completed_batches"]
+        )
+    if len(artifact_groups) != len(set(artifact_groups)):
+        raise ValueError("checkpoint artifacts contain duplicate accepted run groups")
+    if len(artifact_plan_groups) != len(set(artifact_plan_groups)):
+        raise ValueError("checkpoint artifacts contain duplicate accepted plan groups")
+    if set(artifact_plan_groups) != set(accepted_plan_groups):
+        raise ValueError("checkpoint accepted plan groups do not match its artifacts")
+    if set(artifact_groups) != set(groups):
+        raise ValueError("checkpoint accepted run groups do not match its artifacts")
     if int(checkpoint.get("valid_window_count", -1)) != expected_windows:
         raise ValueError("checkpoint valid window count is inconsistent")
 
 
 def pending_batch_ids(plan: dict[str, Any], checkpoint: dict[str, Any]) -> tuple[str, ...]:
-    completed = {
-        item if isinstance(item, str) else item["batch_id"]
+    accepted = set(checkpoint.get("accepted_plan_groups", []))
+    if not accepted and checkpoint.get("accepted_run_groups"):
+        plan_groups = {
+            run["run_group_id"] for batch in plan["batches"] for run in batch["run_groups"]
+        }
+        accepted = {
+            group for group in checkpoint.get("accepted_run_groups", []) if group in plan_groups
+        }
+    return tuple(
+        batch["batch_id"] for batch in plan["batches"]
+        if any(run["run_group_id"] not in accepted for run in batch["run_groups"])
+    )
+
+
+def checkpoint_artifacts(checkpoint: dict[str, Any]) -> list[dict[str, Any]]:
+    """Return accepted artifact records, including pre-recovery checkpoints."""
+    artifacts = checkpoint.get("accepted_artifacts")
+    if artifacts is not None:
+        return list(artifacts)
+    return [
+        {
+            "batch_id": item["batch_id"],
+            "attempt": item.get("attempt", 1),
+            "output_directory": item["output_directory"],
+            "valid_windows": int(item["valid_windows"]),
+            "run_groups": list(item.get("run_groups", [])),
+            "plan_run_groups": list(item.get("run_groups", [])),
+        }
         for item in checkpoint.get("completed_batches", [])
-    }
-    return tuple(batch["batch_id"] for batch in plan["batches"] if batch["batch_id"] not in completed)
+    ]
 
 
 def _read_csv(path: Path) -> tuple[list[str], list[dict[str, str]]]:

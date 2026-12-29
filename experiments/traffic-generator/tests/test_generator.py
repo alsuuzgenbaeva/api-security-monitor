@@ -7,7 +7,7 @@ import tempfile
 import threading
 import time
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
@@ -109,6 +109,13 @@ class LocalServer:
 
 
 class GeneratorTests(unittest.TestCase):
+    def test_aligned_schedule_anchor_preserves_final_canonical_window(self):
+        planned = datetime(2026, 12, 29, 0, 0, tzinfo=timezone.utc)
+        wall_now = planned + timedelta(milliseconds=12)
+        anchor = TrafficRunner._schedule_anchor(planned, wall_now, 100.0)
+        self.assertAlmostEqual(anchor, 99.988, places=6)
+        self.assertLess(anchor + 599.999, 700.0)
+
     def test_all_required_scenarios_are_available(self):
         self.assertEqual({
             "normal", "legitimate_high_frequency", "benign_burst", "varied_endpoints_methods",

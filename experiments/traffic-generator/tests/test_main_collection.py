@@ -15,7 +15,10 @@ from experiments.dataset_collection.main_pipeline import (
     pending_batch_ids,
     validate_checkpoint,
 )
-from experiments.dataset_collection.run_main_collection import _build_pilot_command
+from experiments.dataset_collection.run_main_collection import (
+    _build_pilot_command,
+    _recover_failed_batch,
+)
 
 
 class MainCollectionTests(unittest.TestCase):
@@ -93,6 +96,104 @@ class MainCollectionTests(unittest.TestCase):
         checkpoint["accepted_run_groups"].append("main-b01-g01")
         with self.assertRaises(ValueError):
             validate_checkpoint(checkpoint, plan)
+
+    def test_partial_accepted_artifact_leaves_only_unaccepted_plan_groups_pending(self):
+        plan = build_collection_plan(master_seed=7, source_commit="test", smoke_test=True)
+        checkpoint = new_checkpoint(plan)
+        checkpoint["accepted_run_groups"] = ["main-b01-g01"]
+        checkpoint["accepted_plan_groups"] = ["main-b01-g01"]
+        checkpoint["accepted_artifacts"] = [{
+            "batch_id": "batch-01", "output_directory": "recovered", "valid_windows": 1,
+            "run_groups": ["main-b01-g01"], "plan_run_groups": ["main-b01-g01"],
+        }]
+        checkpoint["valid_window_count"] = 1
+        validate_checkpoint(checkpoint, plan)
+        self.assertEqual(pending_batch_ids(plan, checkpoint), ("batch-01",))
+
+    def test_failed_batch_recovery_copies_only_exporter_valid_rows_and_rejects_duplicates(self):
+        plan = build_collection_plan(master_seed=7, source_commit="test", smoke_test=True)
+        batch = plan["batches"][0]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            metadata = root / "metadata"
+            output = root / "output"
+            valid_run_id = "run-valid"
+            rejected_run_id = "run-rejected"
+            valid_group = "main-b01-g01"
+            rejected_group = "main-b01-g02"
+            for run_id, group_id, scenario, label in (
+                (valid_run_id, valid_group, "normal", "normal"),
+                (rejected_run_id, rejected_group, "abnormal_error_rate", "anomalous"),
+            ):
+                run_directory = metadata / run_id
+                run_directory.mkdir(parents=True)
+                (run_directory / "run-metadata.json").write_text(json.dumps({
+                    "run_id": run_id, "run_group_id": group_id,
+                    "scenario_id": scenario, "ground_truth_label": label,
+                    "completion_status": "completed", "planned_request_count": 1,
+                    "actual_request_count": 1,
+                }), encoding="utf-8")
+            output.mkdir()
+            features = [f"feature_{index}" for index in range(12)]
+            dataset_fields = ["dataset_row_index", "dataset_schema_version", "ground_truth_label", *features]
+            with (output / "dataset.csv").open("w", newline="", encoding="utf-8") as handle:
+                writer = csv.DictWriter(handle, fieldnames=dataset_fields)
+                writer.writeheader()
+                writer.writerow({
+                    "dataset_row_index": "1", "dataset_schema_version": DATASET_SCHEMA_VERSION,
+                    "ground_truth_label": "normal", **{feature: "1" for feature in features},
+                })
+            provenance_fields = [
+                "dataset_row_index", "dataset_schema_version", "run_id", "run_group_id",
+                "scenario_id", "behavior_class", "window_index", "window_start_utc",
+                "window_end_utc", "persisted_request_count", "validation_status",
+            ]
+            with (output / "provenance.csv").open("w", newline="", encoding="utf-8") as handle:
+                writer = csv.DictWriter(handle, fieldnames=provenance_fields)
+                writer.writeheader()
+                writer.writerow({
+                    "dataset_row_index": "1", "dataset_schema_version": DATASET_SCHEMA_VERSION,
+                    "run_id": valid_run_id, "run_group_id": valid_group, "scenario_id": "normal",
+                    "behavior_class": "ordinary_usage", "window_index": "0",
+                    "window_start_utc": "2026-01-01T00:00:00Z",
+                    "window_end_utc": "2026-01-01T00:01:00Z", "persisted_request_count": "1",
+                    "validation_status": "valid",
+                })
+            (output / "validation.json").write_text(json.dumps({
+                "dataset_schema_version": DATASET_SCHEMA_VERSION,
+                "feature_schema": FEATURE_SCHEMA_ID,
+                "metadata_run_count": 2, "valid_run_count": 1, "valid_window_count": 1,
+                "dataset_provenance_row_correspondence": True,
+                "issues": [f"{rejected_run_id}: request timestamps do not fill the declared aligned windows"],
+            }), encoding="utf-8")
+            failure = {"attempt": 1, "metadata_directory": str(metadata), "output_directory": str(output)}
+            checkpoint = new_checkpoint(plan)
+            artifact = _recover_failed_batch(
+                root=root, batch=batch, failure=failure, checkpoint=checkpoint, windows_per_run=1,
+            )
+            self.assertIsNotNone(artifact)
+            self.assertEqual(artifact["run_groups"], [valid_group])
+            recovered = Path(artifact["output_directory"])
+            with (recovered / "dataset.csv").open(encoding="utf-8") as handle:
+                self.assertEqual(len(list(csv.DictReader(handle))), 1)
+
+            checkpoint["accepted_artifacts"] = [artifact]
+            checkpoint["accepted_run_groups"] = [valid_group]
+            checkpoint["accepted_plan_groups"] = [valid_group]
+            checkpoint["valid_window_count"] = 1
+            manifest_before = (recovered.parent / "recovery.json").read_bytes()
+            self.assertIsNone(_recover_failed_batch(
+                root=root, batch=batch, failure=failure, checkpoint=checkpoint, windows_per_run=1,
+            ))
+            self.assertEqual(manifest_before, (recovered.parent / "recovery.json").read_bytes())
+
+            conflicting_checkpoint = new_checkpoint(plan)
+            conflicting_checkpoint["accepted_plan_groups"] = [valid_group]
+            with self.assertRaises(ValueError):
+                _recover_failed_batch(
+                    root=root, batch=batch, failure=failure,
+                    checkpoint=conflicting_checkpoint, windows_per_run=1,
+                )
 
     def test_consolidation_preserves_row_correspondence_and_feature_only_matrix(self):
         with tempfile.TemporaryDirectory() as directory:

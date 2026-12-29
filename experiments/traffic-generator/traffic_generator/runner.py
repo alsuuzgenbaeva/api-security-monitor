@@ -90,10 +90,19 @@ class TrafficRunner:
             "requests": [],
         }
 
+        # `_planned_start` returns the exact UTC boundary used by alignment
+        # metadata.  Capture one wall/monotonic pair and map that boundary onto
+        # the monotonic clock.  Previously requests were anchored to the time
+        # after the boundary wait, so a startup delay shifted a request at the
+        # final scheduled offset into the next canonical window.
         actual_start = utc_now()
         started_mono = time.monotonic()
+        schedule_start_mono = self._schedule_anchor(planned_start, actual_start, started_mono)
         execution_seconds = self.configuration.limits.duration_seconds
-        run_deadline = started_mono + execution_seconds
+        # A test or an externally delayed caller may hand us a boundary that is
+        # already in the past.  Keep the drain window usable in that case; for
+        # normal aligned runs this is exactly the canonical planned end.
+        run_deadline = max(schedule_start_mono + execution_seconds, started_mono)
         drain_deadline = run_deadline + self.configuration.limits.timeout_seconds
         stop_event = threading.Event()
         results: list[RequestResult] = []
@@ -143,7 +152,7 @@ class TrafficRunner:
             for spec in plan.requests:
                 if not self._wait_until(started_mono, stop_event, float("inf")):
                     break
-                due = max(started_mono + spec.scheduled_offset_seconds, next_due)
+                due = max(schedule_start_mono + spec.scheduled_offset_seconds, next_due)
                 futures[executor.submit(execute_at, spec, due)] = spec
                 launched.append(spec)
                 next_due = due + min_interval
@@ -245,6 +254,14 @@ class TrafficRunner:
         stop = threading.Event()
         self._wait_until(time.monotonic() + wait_seconds, stop, time.monotonic() + wait_seconds + 0.1)
         return next_minute
+
+    @staticmethod
+    def _schedule_anchor(
+            planned_start: datetime, wall_now: datetime, monotonic_now: float
+    ) -> float:
+        """Map the canonical planned UTC boundary onto the monotonic clock."""
+        planned_offset = max(0.0, (wall_now - planned_start).total_seconds())
+        return monotonic_now - planned_offset
 
     def _alignment_metadata(self, planned_start: datetime) -> dict[str, Any]:
         if not self.configuration.align_window:
