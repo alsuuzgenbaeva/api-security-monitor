@@ -1,6 +1,7 @@
 package com.apisecurity.monitor.securityevent.service;
 
 import com.apisecurity.monitor.securityevent.model.SecurityEventData;
+import com.apisecurity.monitor.ml.detection.MlSecurityEventData;
 import com.apisecurity.monitor.securityevent.repository.SecurityEventRepository;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.stereotype.Service;
@@ -37,6 +38,26 @@ public class SecurityEventService {
         }
 
         String deduplicationKey = createDeduplicationKey(data, suppressionSeconds);
+        try {
+            writer.insert(data, deduplicationKey);
+            return true;
+        } catch (DataIntegrityViolationException persistenceFailure) {
+            if (repository.existsByDeduplicationKey(deduplicationKey)) {
+                return false;
+            }
+            throw persistenceFailure;
+        }
+    }
+
+    @Transactional(readOnly = true)
+    public boolean createMlIfAbsent(MlSecurityEventData data, String deduplicationKey) {
+        Objects.requireNonNull(data, "ML security event data must not be null");
+        if (deduplicationKey == null || deduplicationKey.isBlank()) {
+            throw new IllegalArgumentException("ML deduplication key must not be blank");
+        }
+        if (repository.existsByDeduplicationKey(deduplicationKey)) {
+            return false;
+        }
         try {
             writer.insert(data, deduplicationKey);
             return true;

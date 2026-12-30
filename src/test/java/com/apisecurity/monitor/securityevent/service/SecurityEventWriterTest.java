@@ -4,6 +4,7 @@ import com.apisecurity.monitor.securityevent.model.RiskLevel;
 import com.apisecurity.monitor.securityevent.model.SecurityEvent;
 import com.apisecurity.monitor.securityevent.model.SecurityEventData;
 import com.apisecurity.monitor.securityevent.model.SecurityEventType;
+import com.apisecurity.monitor.ml.detection.MlSecurityEventData;
 import com.apisecurity.monitor.securityevent.repository.SecurityEventRepository;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -111,6 +112,43 @@ class SecurityEventWriterTest {
         verify(repository).saveAndFlush(captor.capture());
         assertThat(captor.getValue().getEventType()).isEqualTo(SecurityEventType.BRUTE_FORCE_ATTEMPT);
         assertThat(captor.getValue().getSourceRequestLogId()).isNull();
+    }
+
+    @Test
+    void mapsMLBehavioralEvidenceWithoutRawRequestContent() {
+        SecurityEventWriter writer = new SecurityEventWriter(repository);
+        MlSecurityEventData data = new MlSecurityEventData(
+                RiskLevel.MEDIUM,
+                Instant.parse("2026-11-27T10:01:00Z"),
+                "127.0.0.1",
+                "Frozen model behavioral anomaly.",
+                10,
+                60,
+                Instant.parse("2026-11-27T10:00:00Z"),
+                Instant.parse("2026-11-27T10:01:00Z"),
+                "random_forest",
+                "phase-11.7-11.8/1.0.0",
+                "api-behavior-window/1.0.0",
+                0.9,
+                0.255,
+                true
+        );
+
+        writer.insert(data, "ml-dedup-key");
+
+        ArgumentCaptor<SecurityEvent> captor = ArgumentCaptor.forClass(SecurityEvent.class);
+        verify(repository).saveAndFlush(captor.capture());
+        SecurityEvent saved = captor.getValue();
+        assertThat(saved.getEventType()).isEqualTo(SecurityEventType.ML_BEHAVIORAL_ANOMALY);
+        assertThat(saved.getSourceRequestLogId()).isNull();
+        assertThat(saved.getMlWindowStart()).isEqualTo(data.windowStart());
+        assertThat(saved.getMlWindowEnd()).isEqualTo(data.windowEnd());
+        assertThat(saved.getMlModelName()).isEqualTo(data.modelName());
+        assertThat(saved.getMlModelVersion()).isEqualTo(data.modelVersion());
+        assertThat(saved.getMlFeatureSchema()).isEqualTo(data.featureSchema());
+        assertThat(saved.getMlAnomalyScore()).isEqualTo(data.anomalyScore());
+        assertThat(saved.getMlDecisionThreshold()).isEqualTo(data.decisionThreshold());
+        assertThat(saved.getDetectionReason()).doesNotContain("/api/");
     }
 
     @Test

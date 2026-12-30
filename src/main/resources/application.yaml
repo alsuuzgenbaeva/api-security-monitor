@@ -78,3 +78,11 @@ ml:
     connect-timeout: 500ms
     response-timeout: 1s
     max-response-bytes: 16384
+  detection:
+    enabled: false
+    fixed-delay-millis: 60000
+    initial-delay-millis: 10000
+    max-execution-millis: 45000
+    lookback-windows: 2
+    max-clients-per-window: 1000
+    max-requests-per-client: 10000

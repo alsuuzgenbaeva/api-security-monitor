@@ -10,6 +10,7 @@ import jakarta.persistence.Id;
 import jakarta.persistence.Index;
 import jakarta.persistence.Table;
 import jakarta.persistence.UniqueConstraint;
+import com.apisecurity.monitor.ml.detection.MlSecurityEventData;
 
 import java.time.Instant;
 
@@ -76,6 +77,27 @@ public class SecurityEvent {
     @Column(name = "deduplication_key", nullable = false, length = 160)
     private String deduplicationKey;
 
+    @Column(name = "ml_window_start")
+    private Instant mlWindowStart;
+
+    @Column(name = "ml_window_end")
+    private Instant mlWindowEnd;
+
+    @Column(name = "ml_model_name", length = 64)
+    private String mlModelName;
+
+    @Column(name = "ml_model_version", length = 128)
+    private String mlModelVersion;
+
+    @Column(name = "ml_feature_schema", length = 128)
+    private String mlFeatureSchema;
+
+    @Column(name = "ml_anomaly_score")
+    private Double mlAnomalyScore;
+
+    @Column(name = "ml_decision_threshold")
+    private Double mlDecisionThreshold;
+
     protected SecurityEvent() {
     }
 
@@ -94,6 +116,30 @@ public class SecurityEvent {
         this.observedClientErrorCount = data.observedClientErrorCount();
         this.configuredClientErrorRatePercent = data.configuredClientErrorRatePercent();
         this.deduplicationKey = deduplicationKey;
+    }
+
+    public SecurityEvent(MlSecurityEventData data, String deduplicationKey) {
+        this.eventType = SecurityEventType.ML_BEHAVIORAL_ANOMALY;
+        this.riskLevel = data.riskLevel();
+        this.occurredAt = data.occurredAt();
+        this.clientIp = data.clientIp();
+        this.detectionReason = data.detectionReason();
+        this.sourceRequestLogId = null;
+        this.observedRequestCount = data.observedRequestCount();
+        this.configuredThreshold = 0;
+        this.windowSeconds = data.windowSeconds();
+        this.observedDistinctPathCount = null;
+        this.configuredDistinctPathThreshold = null;
+        this.observedClientErrorCount = null;
+        this.configuredClientErrorRatePercent = null;
+        this.deduplicationKey = deduplicationKey;
+        this.mlWindowStart = data.windowStart();
+        this.mlWindowEnd = data.windowEnd();
+        this.mlModelName = data.modelName();
+        this.mlModelVersion = data.modelVersion();
+        this.mlFeatureSchema = data.featureSchema();
+        this.mlAnomalyScore = data.anomalyScore();
+        this.mlDecisionThreshold = data.decisionThreshold();
     }
 
     public Long getId() {
@@ -154,5 +200,33 @@ public class SecurityEvent {
 
     public String getDeduplicationKey() {
         return deduplicationKey;
+    }
+
+    public Instant getMlWindowStart() {
+        return mlWindowStart;
+    }
+
+    public Instant getMlWindowEnd() {
+        return mlWindowEnd;
+    }
+
+    public String getMlModelName() {
+        return mlModelName;
+    }
+
+    public String getMlModelVersion() {
+        return mlModelVersion;
+    }
+
+    public String getMlFeatureSchema() {
+        return mlFeatureSchema;
+    }
+
+    public Double getMlAnomalyScore() {
+        return mlAnomalyScore;
+    }
+
+    public Double getMlDecisionThreshold() {
+        return mlDecisionThreshold;
     }
 }

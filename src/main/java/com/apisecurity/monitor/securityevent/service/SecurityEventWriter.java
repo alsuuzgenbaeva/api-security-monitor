@@ -2,6 +2,7 @@ package com.apisecurity.monitor.securityevent.service;
 
 import com.apisecurity.monitor.securityevent.model.SecurityEvent;
 import com.apisecurity.monitor.securityevent.model.SecurityEventData;
+import com.apisecurity.monitor.ml.detection.MlSecurityEventData;
 import com.apisecurity.monitor.securityevent.repository.SecurityEventRepository;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Propagation;
@@ -18,6 +19,11 @@ public class SecurityEventWriter {
 
     @Transactional(propagation = Propagation.REQUIRES_NEW)
     public void insert(SecurityEventData data, String deduplicationKey) {
+        repository.saveAndFlush(new SecurityEvent(data, deduplicationKey));
+    }
+
+    @Transactional(propagation = Propagation.REQUIRES_NEW)
+    public void insert(MlSecurityEventData data, String deduplicationKey) {
         repository.saveAndFlush(new SecurityEvent(data, deduplicationKey));
     }
 }

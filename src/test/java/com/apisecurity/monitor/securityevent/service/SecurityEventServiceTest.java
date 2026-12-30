@@ -3,6 +3,7 @@ package com.apisecurity.monitor.securityevent.service;
 import com.apisecurity.monitor.securityevent.model.RiskLevel;
 import com.apisecurity.monitor.securityevent.model.SecurityEventData;
 import com.apisecurity.monitor.securityevent.model.SecurityEventType;
+import com.apisecurity.monitor.ml.detection.MlSecurityEventData;
 import com.apisecurity.monitor.securityevent.repository.SecurityEventRepository;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -51,7 +52,7 @@ class SecurityEventServiceTest {
         boolean created = service.createIfNotSuppressed(data(), Duration.ofSeconds(30));
 
         assertThat(created).isFalse();
-        verify(writer, never()).insert(any(), any());
+        verify(writer, never()).insert(any(SecurityEventData.class), any());
     }
 
     @Test
@@ -117,6 +118,33 @@ class SecurityEventServiceTest {
         assertThat(transactional.readOnly()).isTrue();
     }
 
+    @Test
+    void MLEventUsesExactKeyAndDoesNotUseRuleSuppression() {
+        MlSecurityEventData mlData = mlData();
+
+        assertThat(service.createMlIfAbsent(mlData, "ml-key")).isTrue();
+        verify(writer).insert(mlData, "ml-key");
+        verify(repository).existsByDeduplicationKey("ml-key");
+        verify(repository, never()).existsByEventTypeAndClientIpAndOccurredAtGreaterThanEqual(any(), any(), any());
+    }
+
+    @Test
+    void MLEventDuplicateIsIdempotentlyIgnored() {
+        when(repository.existsByDeduplicationKey("ml-key")).thenReturn(true);
+
+        assertThat(service.createMlIfAbsent(mlData(), "ml-key")).isFalse();
+        verify(writer, never()).insert(any(MlSecurityEventData.class), any());
+    }
+
+    @Test
+    void concurrentMLDuplicateKeyIsHandledByDatabaseUniqueness() {
+        doThrow(new DataIntegrityViolationException("duplicate key"))
+                .when(writer).insert(eq(mlData()), eq("ml-key"));
+        when(repository.existsByDeduplicationKey("ml-key")).thenReturn(false, true);
+
+        assertThat(service.createMlIfAbsent(mlData(), "ml-key")).isFalse();
+    }
+
     private SecurityEventData data() {
         return data(SecurityEventType.EXCESSIVE_REQUESTS);
     }
@@ -132,6 +160,25 @@ class SecurityEventServiceTest {
                 5,
                 5,
                 10
+        );
+    }
+
+    private MlSecurityEventData mlData() {
+        return new MlSecurityEventData(
+                RiskLevel.MEDIUM,
+                OCCURRED_AT,
+                "127.0.0.1",
+                "ML anomaly",
+                10,
+                60,
+                OCCURRED_AT.minusSeconds(60),
+                OCCURRED_AT,
+                "random_forest",
+                "phase-11.7-11.8/1.0.0",
+                "api-behavior-window/1.0.0",
+                0.9,
+                0.255,
+                true
         );
     }
 }

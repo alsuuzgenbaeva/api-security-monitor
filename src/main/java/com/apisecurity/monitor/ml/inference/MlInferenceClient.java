@@ -6,6 +6,7 @@ import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpMethod;
 import org.springframework.http.MediaType;
@@ -62,6 +63,7 @@ public class MlInferenceClient {
     private final RestTemplate restTemplate;
     private final URI predictUri;
 
+    @Autowired
     public MlInferenceClient(ObjectMapper objectMapper, MlInferenceProperties properties) {
         this(objectMapper, properties, createRestTemplate(properties));
     }
