@@ -70,3 +70,11 @@ monitoring:
 server:
   address: 127.0.0.1
   port: 8080
+
+ml:
+  inference:
+    enabled: false
+    service-url: http://127.0.0.1:8765
+    connect-timeout: 500ms
+    response-timeout: 1s
+    max-response-bytes: 16384
