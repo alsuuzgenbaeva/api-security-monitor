@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import json
+import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest.mock import patch
 
 from experiments.dataset_collection.pipeline import (
     FEATURE_SCHEMA_ID,
@@ -10,6 +13,7 @@ from experiments.dataset_collection.pipeline import (
     pilot_runs,
     replacement_runs,
     smoke_runs,
+    collect_pilot,
     validate_generator_metadata,
 )
 
@@ -89,6 +93,36 @@ class DatasetPipelineTests(unittest.TestCase):
         }
         with self.assertRaises(ValueError):
             validate_generator_metadata(metadata, expected_run_id="run-1")
+
+    def test_collection_continues_independent_groups_after_one_runtime_failure(self) -> None:
+        calls = []
+
+        class FakeRunner:
+            def __init__(self, configuration, credentials=None):
+                self.configuration = configuration
+
+            def run(self, _plan):
+                calls.append(self.configuration.run_group_id)
+                if self.configuration.run_group_id == "group-a":
+                    raise ValueError("synthetic scheduling failure")
+                return {"run_group_id": self.configuration.run_group_id}
+
+        with tempfile.TemporaryDirectory() as directory:
+            with patch("experiments.dataset_collection.pipeline.TrafficRunner", FakeRunner), \
+                    patch("experiments.dataset_collection.pipeline.validate_generator_metadata"):
+                results = collect_pilot(
+                    target="http://127.0.0.1:18080",
+                    output=Path(directory),
+                    duration_seconds=60,
+                    runs=2,
+                    replacement_scenarios=("normal", "abnormal_error_rate"),
+                    replacement_run_group_ids=("group-a", "group-b"),
+                    replacement_seeds=(9001, 9002),
+                )
+            self.assertEqual(["group-a", "group-b"], calls)
+            self.assertEqual(["group-b"], [item["run_group_id"] for item in results])
+            failures = json.loads((Path(directory) / "collection-failures.json").read_text())
+            self.assertEqual(["group-a"], [item["run_group_id"] for item in failures["failures"]])
 
     def test_workflow_preserves_failed_database_and_uses_explicit_artifact_row_keys(self) -> None:
         repository_root = Path(__file__).resolve().parents[2]

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ipaddress
+import json
 import sys
 import uuid
 from dataclasses import dataclass
@@ -224,26 +225,44 @@ def collect_pilot(
         raise ValueError("pilot duration must contain complete 60-second windows")
     output.mkdir(parents=True, exist_ok=True)
     results: list[dict[str, Any]] = []
+    failures: list[dict[str, Any]] = []
     for spec in run_specs:
-        plan = build_scenario(spec.scenario_id, seed=spec.seed, duration_seconds=duration_seconds)
-        limits = ExecutionLimits(
-            duration_seconds=duration_seconds,
-            request_count=max(len(plan.requests), 1),
-            concurrency=4,
-            max_rate_per_second=20.0,
-            timeout_seconds=5.0,
+        try:
+            plan = build_scenario(spec.scenario_id, seed=spec.seed, duration_seconds=duration_seconds)
+            limits = ExecutionLimits(
+                duration_seconds=duration_seconds,
+                request_count=max(len(plan.requests), 1),
+                concurrency=4,
+                max_rate_per_second=20.0,
+                timeout_seconds=5.0,
+            )
+            metadata = TrafficRunner(
+                RunConfiguration(
+                    target_url=target,
+                    limits=limits,
+                    output_directory=output,
+                    run_group_id=spec.run_group_id,
+                    align_window=True,
+                    application_profile="experimental",
+                ),
+                credentials=credentials,
+            ).run(plan)
+            validate_generator_metadata(metadata)
+            results.append(metadata)
+        except Exception as exc:  # preserve independent groups for strict export/recovery
+            failures.append({
+                "run_group_id": spec.run_group_id,
+                "scenario_id": spec.scenario_id,
+                "seed": spec.seed,
+                "error_type": type(exc).__name__,
+                "error": str(exc),
+            })
+    if failures:
+        (output / "collection-failures.json").write_text(
+            json.dumps({
+                "schema_version": "traffic-generator/collection-failures/1.0.0",
+                "failures": failures,
+            }, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
         )
-        metadata = TrafficRunner(
-            RunConfiguration(
-                target_url=target,
-                limits=limits,
-                output_directory=output,
-                run_group_id=spec.run_group_id,
-                align_window=True,
-                application_profile="experimental",
-            ),
-            credentials=credentials,
-        ).run(plan)
-        validate_generator_metadata(metadata)
-        results.append(metadata)
     return results

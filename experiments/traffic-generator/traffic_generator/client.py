@@ -7,6 +7,7 @@ import threading
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from urllib.parse import urlencode, urljoin
 
 from .models import Credentials, RequestSpec
@@ -48,6 +49,7 @@ class HttpClient:
         self._csrf_token: str | None = None
         self._authenticated = False
         self._authentication_request_count = 0
+        self._last_request_started_at_utc: datetime | None = None
 
     @property
     def authenticated(self) -> bool:
@@ -57,13 +59,21 @@ class HttpClient:
     def authentication_request_count(self) -> int:
         return self._authentication_request_count
 
+    @property
+    def last_request_started_at_utc(self) -> datetime | None:
+        return self._last_request_started_at_utc
+
     def request(self, spec: RequestSpec) -> HttpResponse:
+        self._last_request_started_at_utc = None
         deadline = time.monotonic() + self.timeout_seconds
         if spec.method == "POST" and not self._authenticated:
             self._authenticate(deadline)
+        self._last_request_started_at_utc = datetime.now(timezone.utc)
         response = self._open(spec, csrf_token=self._csrf_token, deadline=deadline)
         if self._looks_like_login(response):
-            response = self._open(spec, csrf_token=self._authenticate(deadline), deadline=deadline)
+            csrf_token = self._authenticate(deadline)
+            self._last_request_started_at_utc = datetime.now(timezone.utc)
+            response = self._open(spec, csrf_token=csrf_token, deadline=deadline)
         return response
 
     def _authenticate(self, deadline: float) -> str:

@@ -13,6 +13,9 @@ from typing import Any
 REPOSITORY = Path(__file__).resolve().parents[2]
 if str(REPOSITORY) not in sys.path:
     sys.path.insert(0, str(REPOSITORY))
+TRAFFIC_GENERATOR = REPOSITORY / "experiments/traffic-generator"
+if str(TRAFFIC_GENERATOR) not in sys.path:
+    sys.path.insert(0, str(TRAFFIC_GENERATOR))
 
 from experiments.dataset_collection.main_pipeline import (
     CHECKPOINT_WINDOWS,
@@ -26,6 +29,11 @@ from experiments.dataset_collection.main_pipeline import (
     validate_collection_plan,
     write_json_atomic,
 )
+from traffic_generator.runner import TrafficRunner
+from traffic_generator.scenarios import build_scenario
+
+
+DEFAULT_MAX_BATCH_ATTEMPTS = 3
 
 
 def _repository_root() -> Path:
@@ -163,6 +171,96 @@ def _accepted_artifacts(root: Path, checkpoint: dict[str, Any]) -> list[tuple[st
             int(completed["valid_windows"]),
         ))
     return artifacts
+
+
+def _preflight_pending(*, root: Path, plan: dict[str, Any], checkpoint: dict[str, Any]) -> int:
+    """Check every pending plan run and the latest failed replacement seeds.
+
+    This only builds and projects schedules; it does not contact the target,
+    create a database, or write collection artifacts.
+    """
+    accepted = set(checkpoint.get("accepted_plan_groups", []))
+    records: list[dict[str, Any]] = []
+    for batch in plan["batches"]:
+        for run in batch["run_groups"]:
+            if run["run_group_id"] not in accepted:
+                records.append({
+                    "source": "plan",
+                    "batch_id": batch["batch_id"],
+                    "run_group_id": run["run_group_id"],
+                    "scenario_id": run["scenario_id"],
+                    "seed": int(run["seed"]),
+                })
+
+    # Include replacement seeds from the most recent failed attempt for each
+    # pending batch.  They are diagnostic preflight inputs only; they never
+    # replace the immutable plan or alter the next collection seed.
+    latest_failures: dict[str, dict[str, Any]] = {}
+    for failure in checkpoint.get("failed_batches", []):
+        batch_id = str(failure.get("batch_id"))
+        if (batch_id not in latest_failures
+                or int(failure.get("attempt", 0)) > int(latest_failures[batch_id].get("attempt", 0))):
+            latest_failures[batch_id] = failure
+    for failure in latest_failures.values():
+        batch_id = str(failure.get("batch_id"))
+        command_path = Path(failure.get("metadata_directory", "")).parent / "batch-command.json"
+        if not command_path.is_file():
+            continue
+        command = read_json(command_path)
+        for group_id, scenario_id, seed in zip(
+                command.get("command", [])[command.get("command", []).index("-RunGroupIds") + 1].split(",")
+                if "-RunGroupIds" in command.get("command", []) else [],
+                command.get("scenario_ids", []), command.get("seeds", []), strict=False):
+            if str(group_id) in checkpoint.get("accepted_run_groups", []):
+                continue
+            records.append({
+                "source": "failed_attempt",
+                "batch_id": batch_id,
+                "run_group_id": str(group_id),
+                "scenario_id": str(scenario_id),
+                "seed": int(seed),
+            })
+
+    seen: set[tuple[str, int]] = set()
+    results: list[dict[str, Any]] = []
+    for record in records:
+        key = (record["run_group_id"], record["seed"])
+        if key in seen:
+            continue
+        seen.add(key)
+        result = dict(record)
+        try:
+            scenario = build_scenario(
+                record["scenario_id"], seed=record["seed"], duration_seconds=600.0
+            )
+            scheduled, scheduler = TrafficRunner._prepare_schedule(
+                scenario.requests, 600.0, 20.0, aligned=True
+            )
+            result.update({
+                "status": "feasible",
+                "request_count": len(scheduled),
+                "projected_window_count": scheduler["projected_window_count"],
+                "adjusted_request_count": scheduler["adjusted_request_count"],
+                "rate_limit_mode": scheduler["rate_limit_mode"],
+                "max_planned_offset_seconds": max(
+                    request.scheduled_offset_seconds for request in scheduled
+                ),
+            })
+        except Exception as exc:
+            result.update({
+                "status": "infeasible",
+                "error_type": type(exc).__name__,
+                "error": str(exc),
+            })
+        results.append(result)
+    print(json.dumps({
+        "schema_version": "main-collection-scheduler-preflight/1.0.0",
+        "collection_target_windows": plan["target_valid_windows"],
+        "accepted_windows": checkpoint["valid_window_count"],
+        "pending_record_count": len(results),
+        "results": results,
+    }, indent=2, sort_keys=True))
+    return 0 if all(item["status"] == "feasible" for item in results) else 2
 
 
 def _verify_completed_artifact(
@@ -427,6 +525,8 @@ def execute(args: argparse.Namespace) -> int:
     if checkpoint_path.exists():
         checkpoint = read_json(checkpoint_path)
         validate_checkpoint(checkpoint, plan)
+        if args.preflight_only:
+            return _preflight_pending(root=root, plan=plan, checkpoint=checkpoint)
         if _recover_failed_batches(root=root, plan=plan, checkpoint=checkpoint):
             write_json_atomic(checkpoint_path, checkpoint)
             validate_checkpoint(checkpoint, plan)
@@ -465,6 +565,13 @@ def execute(args: argparse.Namespace) -> int:
             print(f"batch {batch_id} is failed; resume with --retry-failed", file=sys.stderr)
             return 2
         attempt = max((int(item.get("attempt", 0)) for item in previous_failures), default=0) + 1
+        if attempt > args.max_attempts_per_batch:
+            print(
+                f"batch {batch_id} exceeded the bounded retry limit "
+                f"({args.max_attempts_per_batch} attempts); preserving pending groups",
+                file=sys.stderr,
+            )
+            return 2
         candidate_output = root / "batches" / f"{batch_id}-attempt-{attempt:02d}" / "output"
         existing_complete = False
         if candidate_output.is_dir():
@@ -480,6 +587,13 @@ def execute(args: argparse.Namespace) -> int:
         while candidate_output.parent.exists() and not existing_complete:
             attempt += 1
             candidate_output = root / "batches" / f"{batch_id}-attempt-{attempt:02d}" / "output"
+        if attempt > args.max_attempts_per_batch:
+            print(
+                f"batch {batch_id} exceeded the bounded retry limit "
+                f"({args.max_attempts_per_batch} attempts); preserving pending groups",
+                file=sys.stderr,
+            )
+            return 2
         replacement = attempt > 1 or len(missing_runs) != len(batch["run_groups"])
         expected_windows = len(missing_runs) * int(plan["windows_per_run"])
         planned_groups = [
@@ -591,10 +705,15 @@ def main() -> int:
     parser.add_argument("--retry-failed", action="store_true")
     parser.add_argument("--recover-only", action="store_true",
                         help="Verify and recover accepted groups without scheduling runs")
+    parser.add_argument("--preflight-only", action="store_true",
+                        help="Project all pending schedules without contacting the target")
     parser.add_argument("--max-batches", type=int, default=10)
+    parser.add_argument("--max-attempts-per-batch", type=int, default=DEFAULT_MAX_BATCH_ATTEMPTS)
     args = parser.parse_args()
     if args.max_batches < 1:
         parser.error("--max-batches must be positive")
+    if args.max_attempts_per_batch < 1:
+        parser.error("--max-attempts-per-batch must be positive")
     try:
         return execute(args)
     except KeyboardInterrupt:

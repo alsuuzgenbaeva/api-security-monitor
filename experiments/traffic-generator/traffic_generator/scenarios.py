@@ -7,6 +7,7 @@ import string
 from collections.abc import Callable
 
 from .models import RequestSpec, ScenarioPlan
+from .timing import CANONICAL_WINDOW_SECONDS, WINDOW_BOUNDARY_MARGIN_SECONDS
 
 
 DEFAULT_DURATION_SECONDS = 60.0
@@ -14,7 +15,10 @@ MONITORED_TEST_PATH = "/api/test"
 
 
 def _offsets(rng: random.Random, count: int, duration: float, mode: str) -> list[float]:
-    latest = max(0.001, duration - 0.001)
+    boundary_margin = (
+        WINDOW_BOUNDARY_MARGIN_SECONDS if duration >= CANONICAL_WINDOW_SECONDS else 0.001
+    )
+    latest = max(0.001, duration - boundary_margin)
     if mode == "burst":
         centers = sorted((rng.uniform(0.15, 0.35), rng.uniform(0.65, 0.85)))
         values = [min(latest, max(0.0, rng.gauss(centers[index % 2] * duration, duration * 0.035)))
@@ -31,20 +35,29 @@ def _offsets(rng: random.Random, count: int, duration: float, mode: str) -> list
     if window_count > 1 and math.isclose(duration / 60.0, window_count):
         if count < window_count:
             raise ValueError("An aligned scenario needs at least one request per 60-second window")
+        values = [
+            min(
+                value,
+                min(duration, (math.floor(value / CANONICAL_WINDOW_SECONDS) + 1)
+                    * CANONICAL_WINDOW_SECONDS) - boundary_margin,
+            )
+            for value in values
+        ]
         for window_index in range(window_count):
-            window_start = window_index * 60.0
-            window_end = min(duration, window_start + 60.0)
+            window_start = window_index * CANONICAL_WINDOW_SECONDS
+            window_end = min(duration, window_start + CANONICAL_WINDOW_SECONDS)
             if any(window_start <= value < window_end for value in values):
                 continue
             donor_index = next(
                 index for index, value in enumerate(values)
                 if sum(
-                    math.floor(value / 60.0) * 60.0 <= candidate
-                    < min(duration, math.floor(value / 60.0) * 60.0 + 60.0)
+                    math.floor(value / CANONICAL_WINDOW_SECONDS) * CANONICAL_WINDOW_SECONDS <= candidate
+                    < min(duration, math.floor(value / CANONICAL_WINDOW_SECONDS)
+                          * CANONICAL_WINDOW_SECONDS + CANONICAL_WINDOW_SECONDS)
                     for candidate in values
                 ) > 1
             )
-            values[donor_index] = min(window_end - 0.001, window_start + 0.5)
+            values[donor_index] = min(window_end - boundary_margin, window_start + 0.5)
     return sorted(values)
 
 
