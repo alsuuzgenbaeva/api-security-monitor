@@ -4,6 +4,8 @@ import com.apisecurity.monitor.monitoring.dto.MonitoringSummaryResponse;
 import com.apisecurity.monitor.monitoring.dto.PagedResponse;
 import com.apisecurity.monitor.monitoring.dto.RequestLogResponse;
 import com.apisecurity.monitor.monitoring.dto.SecurityEventResponse;
+import com.apisecurity.monitor.monitoring.dto.DetectionSource;
+import com.apisecurity.monitor.ml.detection.MlSecurityEventData;
 import com.apisecurity.monitor.requestlog.model.ApiRequestLog;
 import com.apisecurity.monitor.requestlog.model.RequestLogData;
 import com.apisecurity.monitor.requestlog.repository.ApiRequestLogRepository;
@@ -21,6 +23,7 @@ import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.data.domain.PageImpl;
 import org.springframework.data.domain.Pageable;
 import org.springframework.data.domain.Sort;
+import org.springframework.data.jpa.domain.Specification;
 import org.springframework.test.util.ReflectionTestUtils;
 
 import java.time.Clock;
@@ -64,10 +67,14 @@ class MonitoringQueryServiceTest {
                 .thenReturn(3L);
         when(securityEventRepository.count()).thenReturn(7L);
         when(securityEventRepository.countByOccurredAtGreaterThanEqual(cutoff)).thenReturn(2L);
+        when(securityEventRepository.countByEventType(SecurityEventType.ML_BEHAVIORAL_ANOMALY)).thenReturn(1L);
+        when(securityEventRepository.countByEventTypeAndOccurredAtGreaterThanEqual(
+                SecurityEventType.ML_BEHAVIORAL_ANOMALY, cutoff)).thenReturn(1L);
 
         MonitoringSummaryResponse summary = service.getSummary();
 
-        assertThat(summary).isEqualTo(new MonitoringSummaryResponse(120, 45, 3, 7, 2, NOW));
+        assertThat(summary).isEqualTo(new MonitoringSummaryResponse(
+                120, 45, 3, 7, 2, 6, 1, 1, 1, NOW));
     }
 
     @Test
@@ -214,5 +221,58 @@ class MonitoringQueryServiceTest {
                 6L,
                 60
         ));
+    }
+
+    @Test
+    void mapsMachineLearningEvidenceWithoutLeakingItIntoRuleBasedEvents() {
+        Instant windowStart = NOW.minusSeconds(60);
+        SecurityEvent event = new SecurityEvent(new MlSecurityEventData(
+                RiskLevel.MEDIUM,
+                NOW,
+                "127.0.0.1",
+                "ML behavioral anomaly detected.",
+                300,
+                60,
+                windowStart,
+                NOW,
+                "random_forest",
+                "phase-11.7-11.8/1.0.0",
+                "api-behavior-window/1.0.0",
+                0.965,
+                0.255,
+                true
+        ), "ml-deduplication-key");
+        ReflectionTestUtils.setField(event, "id", 12L);
+        when(securityEventRepository.findAll(any(Pageable.class)))
+                .thenReturn(new PageImpl<>(List.of(event)));
+
+        SecurityEventResponse response = service.getEvents(0, 20).content().getFirst();
+
+        assertThat(response.detectionSource()).isEqualTo(DetectionSource.MACHINE_LEARNING);
+        assertThat(response.modelName()).isEqualTo("random_forest");
+        assertThat(response.modelVersion()).isEqualTo("phase-11.7-11.8/1.0.0");
+        assertThat(response.featureSchema()).isEqualTo("api-behavior-window/1.0.0");
+        assertThat(response.anomalyScore()).isEqualTo(0.965);
+        assertThat(response.decisionThreshold()).isEqualTo(0.255);
+        assertThat(response.windowStart()).isEqualTo(windowStart);
+        assertThat(response.windowEnd()).isEqualTo(NOW);
+    }
+
+    @Test
+    void appliesMachineLearningEventFilterAndPreservesNewestFirstPagination() {
+        when(securityEventRepository.findAll(
+                org.mockito.ArgumentMatchers.<Specification<SecurityEvent>>any(), any(Pageable.class)))
+                .thenReturn(new PageImpl<>(List.of()));
+
+        service.getEvents(2, 1_000, SecurityEventType.ML_BEHAVIORAL_ANOMALY,
+                NOW.minusSeconds(120), NOW);
+
+        ArgumentCaptor<Pageable> pageableCaptor = ArgumentCaptor.forClass(Pageable.class);
+        verify(securityEventRepository).findAll(
+                org.mockito.ArgumentMatchers.<Specification<SecurityEvent>>any(), pageableCaptor.capture());
+        assertThat(pageableCaptor.getValue().getPageNumber()).isEqualTo(2);
+        assertThat(pageableCaptor.getValue().getPageSize()).isEqualTo(100);
+        assertThat(pageableCaptor.getValue().getSort().getOrderFor("occurredAt").getDirection())
+                .isEqualTo(Sort.Direction.DESC);
     }
 }

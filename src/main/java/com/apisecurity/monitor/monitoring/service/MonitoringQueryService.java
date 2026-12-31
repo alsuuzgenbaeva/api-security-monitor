@@ -4,14 +4,17 @@ import com.apisecurity.monitor.monitoring.dto.MonitoringSummaryResponse;
 import com.apisecurity.monitor.monitoring.dto.PagedResponse;
 import com.apisecurity.monitor.monitoring.dto.RequestLogResponse;
 import com.apisecurity.monitor.monitoring.dto.SecurityEventResponse;
+import com.apisecurity.monitor.monitoring.dto.DetectionSource;
 import com.apisecurity.monitor.requestlog.model.ApiRequestLog;
 import com.apisecurity.monitor.requestlog.repository.ApiRequestLogRepository;
 import com.apisecurity.monitor.securityevent.model.SecurityEvent;
+import com.apisecurity.monitor.securityevent.model.SecurityEventType;
 import com.apisecurity.monitor.securityevent.repository.SecurityEventRepository;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.data.domain.Pageable;
 import org.springframework.data.domain.Sort;
+import org.springframework.data.jpa.domain.Specification;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -44,13 +47,23 @@ public class MonitoringQueryService {
     public MonitoringSummaryResponse getSummary() {
         Instant generatedAt = clock.instant();
         Instant recentCutoff = generatedAt.minus(RECENT_PERIOD);
+        long totalSecurityEvents = securityEventRepository.count();
+        long securityEventsLast24Hours = securityEventRepository.countByOccurredAtGreaterThanEqual(recentCutoff);
+        long totalMlBehavioralAnomalies = securityEventRepository.countByEventType(
+                SecurityEventType.ML_BEHAVIORAL_ANOMALY);
+        long mlBehavioralAnomaliesLast24Hours = securityEventRepository.countByEventTypeAndOccurredAtGreaterThanEqual(
+                SecurityEventType.ML_BEHAVIORAL_ANOMALY, recentCutoff);
         return new MonitoringSummaryResponse(
                 requestLogRepository.count(),
                 requestLogRepository.countByRequestedAtGreaterThanEqual(recentCutoff),
                 requestLogRepository.countByResponseStatusGreaterThanEqualAndRequestedAtGreaterThanEqual(
                         400, recentCutoff),
-                securityEventRepository.count(),
-                securityEventRepository.countByOccurredAtGreaterThanEqual(recentCutoff),
+                totalSecurityEvents,
+                securityEventsLast24Hours,
+                totalSecurityEvents - totalMlBehavioralAnomalies,
+                totalMlBehavioralAnomalies,
+                securityEventsLast24Hours - mlBehavioralAnomaliesLast24Hours,
+                mlBehavioralAnomaliesLast24Hours,
                 generatedAt
         );
     }
@@ -64,6 +77,38 @@ public class MonitoringQueryService {
     public PagedResponse<SecurityEventResponse> getEvents(int page, int size) {
         Pageable pageable = recentFirstPage(page, size, "occurredAt");
         Page<SecurityEventResponse> result = securityEventRepository.findAll(pageable).map(this::toResponse);
+        return PagedResponse.from(result);
+    }
+
+    public PagedResponse<SecurityEventResponse> getEvents(
+            int page,
+            int size,
+            SecurityEventType eventType,
+            Instant from,
+            Instant to
+    ) {
+        if (eventType == null && from == null && to == null) {
+            return getEvents(page, size);
+        }
+        if (from != null && to != null && from.isAfter(to)) {
+            throw new IllegalArgumentException("Event filter start must not be after its end");
+        }
+        Pageable pageable = recentFirstPage(page, size, "occurredAt");
+        Specification<SecurityEvent> specification = (root, query, criteriaBuilder) -> {
+            var predicates = new java.util.ArrayList<jakarta.persistence.criteria.Predicate>();
+            if (eventType != null) {
+                predicates.add(criteriaBuilder.equal(root.get("eventType"), eventType));
+            }
+            if (from != null) {
+                predicates.add(criteriaBuilder.greaterThanOrEqualTo(root.get("occurredAt"), from));
+            }
+            if (to != null) {
+                predicates.add(criteriaBuilder.lessThanOrEqualTo(root.get("occurredAt"), to));
+            }
+            return criteriaBuilder.and(predicates.toArray(jakarta.persistence.criteria.Predicate[]::new));
+        };
+        Page<SecurityEventResponse> result = securityEventRepository.findAll(specification, pageable)
+                .map(this::toResponse);
         return PagedResponse.from(result);
     }
 
@@ -91,6 +136,7 @@ public class MonitoringQueryService {
     }
 
     private SecurityEventResponse toResponse(SecurityEvent event) {
+        boolean machineLearning = event.getEventType() == SecurityEventType.ML_BEHAVIORAL_ANOMALY;
         return new SecurityEventResponse(
                 event.getId(),
                 event.getEventType(),
@@ -104,7 +150,15 @@ public class MonitoringQueryService {
                 event.getObservedDistinctPathCount(),
                 event.getConfiguredDistinctPathThreshold(),
                 event.getObservedClientErrorCount(),
-                event.getConfiguredClientErrorRatePercent()
+                event.getConfiguredClientErrorRatePercent(),
+                machineLearning ? DetectionSource.MACHINE_LEARNING : DetectionSource.RULE_BASED,
+                machineLearning ? event.getMlModelName() : null,
+                machineLearning ? event.getMlModelVersion() : null,
+                machineLearning ? event.getMlFeatureSchema() : null,
+                machineLearning ? event.getMlAnomalyScore() : null,
+                machineLearning ? event.getMlDecisionThreshold() : null,
+                machineLearning ? event.getMlWindowStart() : null,
+                machineLearning ? event.getMlWindowEnd() : null
         );
     }
 }

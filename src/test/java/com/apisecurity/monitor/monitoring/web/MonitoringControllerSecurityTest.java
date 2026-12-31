@@ -8,6 +8,8 @@ import com.apisecurity.monitor.anomaly.payload.service.JsonRequestBodyPayloadIns
 import com.apisecurity.monitor.anomaly.payload.service.PayloadSignatureDetector;
 import com.apisecurity.monitor.monitoring.dto.MonitoringSummaryResponse;
 import com.apisecurity.monitor.monitoring.dto.PagedResponse;
+import com.apisecurity.monitor.monitoring.dto.SecurityEventResponse;
+import com.apisecurity.monitor.monitoring.dto.DetectionSource;
 import com.apisecurity.monitor.monitoring.config.MonitoringTimeConfiguration;
 import com.apisecurity.monitor.monitoring.service.MonitoringQueryService;
 import com.apisecurity.monitor.requestlog.config.RequestLoggingProperties;
@@ -15,6 +17,7 @@ import com.apisecurity.monitor.requestlog.service.ApiRequestLogService;
 import com.apisecurity.monitor.security.SecurityConfiguration;
 import com.apisecurity.monitor.securityevent.model.SecurityEventData;
 import com.apisecurity.monitor.securityevent.model.SecurityEventType;
+import com.apisecurity.monitor.securityevent.model.RiskLevel;
 import com.apisecurity.monitor.securityevent.service.SecurityEventService;
 import com.apisecurity.monitor.testapi.TestController;
 import org.junit.jupiter.api.Test;
@@ -142,6 +145,84 @@ class MonitoringControllerSecurityTest {
     }
 
     @Test
+    void administratorCanFilterAndReceiveStructuredMachineLearningEventMetadata() throws Exception {
+        when(monitoringQueryService.getEvents(
+                0, 20, SecurityEventType.ML_BEHAVIORAL_ANOMALY, null, null))
+                .thenReturn(new PagedResponse<>(List.of(new SecurityEventResponse(
+                        12L,
+                        SecurityEventType.ML_BEHAVIORAL_ANOMALY,
+                        RiskLevel.MEDIUM,
+                        Instant.parse("2026-11-16T08:01:00Z"),
+                        "127.0.0.1",
+                        "ML behavioral anomaly detected.",
+                        300,
+                        0,
+                        60,
+                        null,
+                        null,
+                        null,
+                        null,
+                        DetectionSource.MACHINE_LEARNING,
+                        "random_forest",
+                        "phase-11.7-11.8/1.0.0",
+                        "api-behavior-window/1.0.0",
+                        0.965,
+                        0.255,
+                        Instant.parse("2026-11-16T08:00:00Z"),
+                        Instant.parse("2026-11-16T08:01:00Z")
+                )), 0, 20, 1, 1, true, true));
+
+        mockMvc.perform(get("/api/monitoring/events")
+                        .with(user("admin").roles("ADMIN"))
+                        .param("eventType", "ML_BEHAVIORAL_ANOMALY"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.content[0].detectionSource").value("MACHINE_LEARNING"))
+                .andExpect(jsonPath("$.content[0].modelName").value("random_forest"))
+                .andExpect(jsonPath("$.content[0].modelVersion").value("phase-11.7-11.8/1.0.0"))
+                .andExpect(jsonPath("$.content[0].featureSchema").value("api-behavior-window/1.0.0"))
+                .andExpect(jsonPath("$.content[0].anomalyScore").value(0.965))
+                .andExpect(jsonPath("$.content[0].decisionThreshold").value(0.255))
+                .andExpect(jsonPath("$.content[0].windowStart").value("2026-11-16T08:00:00Z"))
+                .andExpect(jsonPath("$.content[0].windowEnd").value("2026-11-16T08:01:00Z"));
+    }
+
+    @Test
+    void legacyRuleBasedEventKeepsMlFieldsNull() throws Exception {
+        when(monitoringQueryService.getEvents(0, 20))
+                .thenReturn(new PagedResponse<>(List.of(new SecurityEventResponse(
+                        13L,
+                        SecurityEventType.EXCESSIVE_REQUESTS,
+                        RiskLevel.MEDIUM,
+                        GENERATED_AT,
+                        "127.0.0.1",
+                        "Observed excessive requests.",
+                        5,
+                        5,
+                        10,
+                        null,
+                        null,
+                        null,
+                        null
+                )), 0, 20, 1, 1, true, true));
+
+        mockMvc.perform(get("/api/monitoring/events").with(user("admin").roles("ADMIN")))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.content[0].detectionSource").value("RULE_BASED"))
+                .andExpect(jsonPath("$.content[0].modelName").doesNotExist())
+                .andExpect(jsonPath("$.content[0].anomalyScore").doesNotExist())
+                .andExpect(jsonPath("$.content[0].windowStart").doesNotExist());
+    }
+
+    @Test
+    void rejectsInvertedEventDateFilter() throws Exception {
+        mockMvc.perform(get("/api/monitoring/events")
+                        .with(user("admin").roles("ADMIN"))
+                        .param("from", "2026-11-16T09:00:00Z")
+                        .param("to", "2026-11-16T08:00:00Z"))
+                .andExpect(status().isBadRequest());
+    }
+
+    @Test
     void testTrafficEndpointRemainsPublic() throws Exception {
         mockMvc.perform(get("/api/test"))
                 .andExpect(status().isOk())
@@ -160,7 +241,10 @@ class MonitoringControllerSecurityTest {
                 .andExpect(content().string(containsString("ENDPOINT_SCANNING")))
                 .andExpect(content().string(containsString("ABNORMAL_ERROR_RATE")))
                 .andExpect(content().string(containsString("eligible client errors")))
-                .andExpect(content().string(containsString("textContent")));
+                .andExpect(content().string(containsString("ML behavioral anomalies")))
+                .andExpect(content().string(containsString("anomaly score")))
+                .andExpect(content().string(containsString("textContent")))
+                .andExpect(content().string(containsString("event-filter")));
     }
 
     @Test

@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Bounded, disposable-database end-to-end verification for Phase 12.3.
+    Bounded, disposable-database end-to-end verification for Phases 12.3 and 13.
 
 .DESCRIPTION
     This script starts only resources owned by this run. It never connects to
@@ -15,7 +15,9 @@
 #>
 
 [CmdletBinding()]
-param()
+param(
+    [switch] $ManualBrowserInspection
+)
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -40,7 +42,7 @@ $environmentNames = @(
     'ML_DETECTION_FIXED_DELAY_MILLIS', 'ML_DETECTION_INITIAL_DELAY_MILLIS',
     'ML_DETECTION_MAX_EXECUTION_MILLIS', 'ML_DETECTION_LOOKBACK_WINDOWS',
     'ML_DETECTION_MAX_CLIENTS_PER_WINDOW', 'ML_DETECTION_MAX_REQUESTS_PER_CLIENT',
-    'MONITOR_ADMIN_PASSWORD', 'TRAFFIC_ADMIN_USERNAME', 'TRAFFIC_ADMIN_PASSWORD'
+    'MONITOR_ADMIN_USERNAME', 'MONITOR_ADMIN_PASSWORD', 'TRAFFIC_ADMIN_USERNAME', 'TRAFFIC_ADMIN_PASSWORD'
 )
 
 function Fail([string] $Message) {
@@ -53,6 +55,93 @@ function Quote-SqlLiteral([string] $Value) {
 
 function Test-FiniteDouble([double] $Value) {
     return (-not [double]::IsNaN($Value) -and -not [double]::IsInfinity($Value))
+}
+
+function Get-Phase13CsrfToken([object] $LoginPage) {
+    $field = @($LoginPage.InputFields | Where-Object { $_.name -eq '_csrf' } | Select-Object -First 1)
+    if ($field.Count -gt 0 -and -not [string]::IsNullOrWhiteSpace([string]$field[0].value)) {
+        return [string]$field[0].value
+    }
+
+    $match = [regex]::Match($LoginPage.Content,
+        '(?is)<input\b[^>]*\bname\s*=\s*["'']_csrf["''][^>]*\bvalue\s*=\s*["'']([^"'']+)["'']')
+    if ($match.Success) {
+        return $match.Groups[1].Value
+    }
+    throw 'Spring Security login page did not provide a CSRF token'
+}
+
+function New-Phase13AuthenticatedWebSession {
+    param(
+        [string] $BaseUrl,
+        [string] $Username,
+        [string] $Password
+    )
+    $session = New-Object Microsoft.PowerShell.Commands.WebRequestSession
+    try {
+        $loginPage = Invoke-WebRequest -UseBasicParsing -Uri "$BaseUrl/login" `
+            -WebSession $session -TimeoutSec 10 -MaximumRedirection 0
+        if ($loginPage.StatusCode -ne 200) {
+            throw "Login page returned HTTP $($loginPage.StatusCode)"
+        }
+        $csrf = Get-Phase13CsrfToken $loginPage
+        $loginResponse = Invoke-WebRequest -UseBasicParsing -Uri "$BaseUrl/login" -Method Post `
+            -WebSession $session -Body @{ username = $Username; password = $Password; _csrf = $csrf } `
+            -TimeoutSec 10 -MaximumRedirection 5
+        if ($loginResponse.StatusCode -ne 200) {
+            throw "Login submission returned HTTP $($loginResponse.StatusCode)"
+        }
+        $finalPath = [string]$loginResponse.BaseResponse.ResponseUri.AbsolutePath
+        if ($finalPath -ne '/monitoring' -and $finalPath -ne '/monitoring/') {
+            throw 'Administrator login did not redirect to the monitoring page'
+        }
+        return $session
+    }
+    catch {
+        throw "Authenticated dashboard session could not be established: $($_.Exception.Message)"
+    }
+}
+
+function Invoke-Phase13AuthenticatedJsonGet {
+    param(
+        [string] $BaseUrl,
+        [string] $Path,
+        [object] $Session,
+        [string] $Label
+    )
+    try {
+        $response = Invoke-WebRequest -UseBasicParsing -Uri ($BaseUrl + $Path) -Method Get `
+            -WebSession $Session -Headers @{ Accept = 'application/json' } `
+            -TimeoutSec 10 -MaximumRedirection 0
+        if ($response.StatusCode -ne 200) {
+            throw "HTTP $($response.StatusCode)"
+        }
+        if ([string]$response.Headers['Content-Type'] -notmatch '(?i)application/json') {
+            throw 'response content type was not application/json'
+        }
+        return ($response.Content | ConvertFrom-Json)
+    }
+    catch {
+        throw "Dashboard $Label request failed: $($_.Exception.Message)"
+    }
+}
+
+function Invoke-Phase13AuthenticatedPageGet {
+    param(
+        [string] $BaseUrl,
+        [object] $Session
+    )
+    try {
+        $response = Invoke-WebRequest -UseBasicParsing -Uri "$BaseUrl/monitoring" -Method Get `
+            -WebSession $Session -TimeoutSec 10 -MaximumRedirection 0
+        if ($response.StatusCode -ne 200 -or $response.Content -notmatch 'API Security Monitoring Dashboard') {
+            throw 'monitoring page did not return the expected dashboard document'
+        }
+        return $response
+    }
+    catch {
+        throw "Dashboard page request failed: $($_.Exception.Message)"
+    }
 }
 
 function Invoke-LoggedNative {
@@ -322,6 +411,8 @@ try {
         Fail 'Generated disposable database name failed the safety guard'
     }
     $appUrl = "jdbc:postgresql://${pgHost}:${pgPort}/${dbName}"
+    $appPort = 8080
+    $adminUsername = 'admin'
     $adminPassword = 'phase123-local-' + [Guid]::NewGuid().ToString('N')
 
     Assert-PortFree 8765 'Python inference service'
@@ -340,7 +431,8 @@ try {
         SPRING_MAIN_WEB_APPLICATION_TYPE = 'servlet'
         PYTHONPATH = $repo
         SERVER_ADDRESS = '127.0.0.1'
-        SERVER_PORT = '8080'
+        SERVER_PORT = [string]$appPort
+        MONITOR_ADMIN_USERNAME = $adminUsername
         MONITOR_ADMIN_PASSWORD = $adminPassword
         ML_INFERENCE_ENABLED = 'false'
         ML_DETECTION_ENABLED = 'false'
@@ -362,7 +454,7 @@ try {
 
     $bootstrapProcess = Start-OwnedProcess $maven @('-q', 'spring-boot:run') `
         (Join-Path $diagnostics 'spring-bootstrap.stdout.log') (Join-Path $diagnostics 'spring-bootstrap.stderr.log')
-    Wait-HttpReady 'http://127.0.0.1:8080/api/test' 75 'Spring Boot bootstrap application' $bootstrapProcess (Join-Path $diagnostics 'spring-bootstrap.stdout.log')
+    Wait-HttpReady "http://127.0.0.1:$appPort/api/test" 75 'Spring Boot bootstrap application' $bootstrapProcess (Join-Path $diagnostics 'spring-bootstrap.stdout.log')
 
     Invoke-DbFile $dbName $migration 'apply-v11'
     Invoke-DbFile $dbName $validation 'validate-v11'
@@ -386,7 +478,8 @@ try {
         SPRING_MAIN_WEB_APPLICATION_TYPE = 'servlet'
         PYTHONPATH = $repo
         SERVER_ADDRESS = '127.0.0.1'
-        SERVER_PORT = '8080'
+        SERVER_PORT = [string]$appPort
+        MONITOR_ADMIN_USERNAME = $adminUsername
         MONITOR_ADMIN_PASSWORD = $adminPassword
         TRAFFIC_ADMIN_USERNAME = 'admin'
         TRAFFIC_ADMIN_PASSWORD = $adminPassword
@@ -402,11 +495,11 @@ try {
     }
     $applicationProcess = Start-OwnedProcess $maven @('-q', 'spring-boot:run') `
         (Join-Path $diagnostics 'spring.stdout.log') (Join-Path $diagnostics 'spring.stderr.log')
-    Wait-HttpReady 'http://127.0.0.1:8080/api/test' 75 'ML-enabled Spring Boot application' $applicationProcess (Join-Path $diagnostics 'spring.stdout.log')
+    Wait-HttpReady "http://127.0.0.1:$appPort/api/test" 75 'ML-enabled Spring Boot application' $applicationProcess (Join-Path $diagnostics 'spring.stdout.log')
 
     $trafficOutput = Join-Path $diagnostics 'traffic'
     New-Item -ItemType Directory -Path $trafficOutput -Force | Out-Null
-    $trafficProcess = Start-OwnedProcess $python @('-B', $trafficGenerator, '--target', 'http://127.0.0.1:8080',
+    $trafficProcess = Start-OwnedProcess $python @('-B', $trafficGenerator, '--target', "http://127.0.0.1:$appPort",
         '--scenario', 'excessive_request_activity', '--seed', '20261231', '--duration-seconds', '60',
         '--request-count', '300', '--rate-per-second', '5', '--max-rate-per-second', '20', '--concurrency', '1',
         '--timeout-seconds', '5', '--align-window', '--profile', 'phase12.3-e2e', '--output', $trafficOutput,
@@ -485,18 +578,104 @@ WHERE event_type = 'ML_BEHAVIORAL_ANOMALY'
     if ($ruleCount -lt 1) {
         Fail 'No rule-based EXCESSIVE_REQUESTS event was persisted alongside the ML event'
     }
+
+    # Phase 13 runtime verification. This deliberately runs before the
+    # application is stopped and before the disposable database is removed.
+    # The SQL counts and metadata below are read from the same database that
+    # produced the Phase 12.3 assertions; no dashboard response is trusted
+    # without comparison to those persisted values.
+    $allEventCount = [int](Invoke-DbScalar $dbName "SELECT count(*) FROM security_event;" 'dashboard-all-event-count')
+    $mlTotalCount = [int](Invoke-DbScalar $dbName "SELECT count(*) FROM security_event WHERE event_type = 'ML_BEHAVIORAL_ANOMALY';" 'dashboard-ml-event-count')
+    $ruleTotalCount = [int](Invoke-DbScalar $dbName "SELECT count(*) FROM security_event WHERE event_type <> 'ML_BEHAVIORAL_ANOMALY';" 'dashboard-rule-event-count')
+    if ($mlTotalCount -lt 1 -or $ruleTotalCount -lt 1) {
+        Fail 'Disposable database did not contain both ML and rule-based events for dashboard verification'
+    }
+
+    $dashboardBaseUrl = "http://127.0.0.1:$appPort"
+    $dashboardSession = New-Phase13AuthenticatedWebSession $dashboardBaseUrl $adminUsername $adminPassword
+    [void](Invoke-Phase13AuthenticatedPageGet $dashboardBaseUrl $dashboardSession)
+    $summary = Invoke-Phase13AuthenticatedJsonGet $dashboardBaseUrl '/api/monitoring/summary' $dashboardSession 'summary'
+    $mlEvents = Invoke-Phase13AuthenticatedJsonGet $dashboardBaseUrl '/api/monitoring/events?page=0&size=100&eventType=ML_BEHAVIORAL_ANOMALY' $dashboardSession 'ML events'
+    $allEvents = Invoke-Phase13AuthenticatedJsonGet $dashboardBaseUrl '/api/monitoring/events?page=0&size=100' $dashboardSession 'all events'
+
+    if ([int64]$summary.totalSecurityEvents -ne $allEventCount -or
+        [int64]$summary.totalMlBehavioralAnomalies -ne $mlTotalCount -or
+        [int64]$summary.totalRuleBasedEvents -ne $ruleTotalCount) {
+        Fail "Dashboard summary counts do not match persisted events (API total/ML/rule=$($summary.totalSecurityEvents)/$($summary.totalMlBehavioralAnomalies)/$($summary.totalRuleBasedEvents); DB=$allEventCount/$mlTotalCount/$ruleTotalCount)"
+    }
+
+    $mlApiContent = @($mlEvents.content)
+    if ([int64]$mlEvents.totalElements -ne $mlTotalCount -or $mlApiContent.Count -ne $mlTotalCount) {
+        Fail "Filtered ML dashboard results do not match persisted count (API total/content=$($mlEvents.totalElements)/$($mlApiContent.Count); DB=$mlTotalCount)"
+    }
+    $apiMlEvent = @($mlApiContent | Where-Object { [string]$_.eventType -eq 'ML_BEHAVIORAL_ANOMALY' } | Select-Object -First 1)
+    if ($apiMlEvent.Count -ne 1) {
+        Fail 'Filtered dashboard response did not contain a ML_BEHAVIORAL_ANOMALY event'
+    }
+    $apiMlEvent = $apiMlEvent[0]
+    if ([string]$apiMlEvent.detectionSource -ne 'MACHINE_LEARNING' -or
+        [string]$apiMlEvent.modelName -ne $mlFields[1] -or
+        [string]$apiMlEvent.modelVersion -ne $mlFields[2] -or
+        [string]$apiMlEvent.featureSchema -ne $mlFields[3]) {
+        Fail 'Filtered dashboard ML metadata does not match the persisted model identity or feature schema'
+    }
+    $apiScore = [double]::Parse([string]$apiMlEvent.anomalyScore, [Globalization.CultureInfo]::InvariantCulture)
+    $apiThreshold = [double]::Parse([string]$apiMlEvent.decisionThreshold, [Globalization.CultureInfo]::InvariantCulture)
+    if (-not (Test-FiniteDouble $apiScore) -or -not (Test-FiniteDouble $apiThreshold) -or
+        [Math]::Abs($apiScore - $score) -gt 1e-12 -or [Math]::Abs($apiThreshold - $threshold) -gt 1e-12) {
+        Fail 'Filtered dashboard ML score or threshold does not match the persisted event'
+    }
+    try {
+        Assert-Phase123CanonicalWindow $windowStart $windowEnd $apiMlEvent.windowStart $apiMlEvent.windowEnd
+    }
+    catch {
+        Fail "Filtered dashboard ML window does not match the persisted canonical window: $($_.Exception.Message)"
+    }
+
+    $allApiContent = @($allEvents.content)
+    if ([int64]$allEvents.totalElements -ne $allEventCount -or $allApiContent.Count -ne $allEventCount) {
+        Fail "Dashboard event page does not contain all persisted events (API total/content=$($allEvents.totalElements)/$($allApiContent.Count); DB=$allEventCount)"
+    }
+    $apiRuleEvents = @($allApiContent | Where-Object { [string]$_.eventType -ne 'ML_BEHAVIORAL_ANOMALY' })
+    if ($apiRuleEvents.Count -lt 1 -or @($apiRuleEvents | Where-Object { [string]$_.detectionSource -eq 'RULE_BASED' }).Count -lt 1) {
+        Fail 'Dashboard event results did not represent a rule-based event alongside the ML event'
+    }
+
+    @(
+        'authenticated_dashboard=true'
+        "summary_total_events=$($summary.totalSecurityEvents)"
+        "summary_ml_events=$($summary.totalMlBehavioralAnomalies)"
+        "summary_rule_events=$($summary.totalRuleBasedEvents)"
+        "filtered_ml_events=$($mlEvents.totalElements)"
+        "all_events=$($allEvents.totalElements)"
+        'ml_metadata_match=true'
+        'rule_event_representation=true'
+    ) | Out-File -LiteralPath (Join-Path $diagnostics 'dashboard-check.log') -Encoding utf8
+
+    if ($ManualBrowserInspection) {
+        Write-Output "Opening the authenticated dashboard URL for optional manual inspection: $dashboardBaseUrl/monitoring"
+        try {
+            Start-Process "$dashboardBaseUrl/monitoring" | Out-Null
+        }
+        catch {
+            Fail "Could not open the dashboard browser: $($_.Exception.Message)"
+        }
+        [void](Read-Host 'Inspect the dashboard, then press Enter to continue disposable-resource cleanup')
+    }
+
     $workflowSucceeded = $true
     $exitCode = 0
-    Write-Output "Phase 12.3 E2E verification passed for disposable database $dbName"
+    Write-Output "Phase 12.3 and Phase 13 dashboard E2E verification passed for disposable database $dbName"
     Write-Output "Persisted requests in canonical window: $requestCount"
     Write-Output "ML_BEHAVIORAL_ANOMALY events before/after retry window: $mlCountBefore/$mlCountAfter"
     Write-Output "Rule-based EXCESSIVE_REQUESTS events: $ruleCount"
+    Write-Output "Dashboard summary events ML/rule: $($summary.totalMlBehavioralAnomalies)/$($summary.totalRuleBasedEvents)"
 } catch {
     if ($preflightOnly) {
         [Console]::Error.WriteLine($_.Exception.Message)
         $exitCode = 2
     } else {
-        [Console]::Error.WriteLine("Phase 12.3 E2E verification failed: " + $_.Exception.Message)
+        [Console]::Error.WriteLine("Phase 12.3/13 E2E verification failed: " + $_.Exception.Message)
         if ($dbName) {
             [Console]::Error.WriteLine("Disposable database retained for inspection: $dbName")
         }

@@ -70,7 +70,7 @@
 
         .metrics {
             display: grid;
-            grid-template-columns: repeat(5, minmax(0, 1fr));
+            grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
             gap: 14px;
             margin-bottom: 22px;
         }
@@ -113,6 +113,8 @@
         .risk-low { color: #166534; background: #dcfce7; }
         .risk-medium { color: #854d0e; background: #fef3c7; }
         .risk-high, .risk-critical { color: #991b1b; background: #fee2e2; }
+        .source-rule { color: #245b9e; background: #e8f1ff; }
+        .source-ml { color: #6b21a8; background: #f3e8ff; }
         .status-ok { color: var(--success); background: #e6f6ed; }
         .status-warning { color: var(--warning); background: #fff3cd; }
         .status-error { color: var(--danger); background: #ffebe9; }
@@ -123,6 +125,8 @@
         .pagination button { padding: 7px 12px; background: var(--navy-soft); font-size: 0.8rem; }
         .page-label, #last-updated { color: var(--muted); font-size: 0.78rem; }
         .refresh-state { justify-content: flex-end; margin: 4px 0 -4px; min-height: 22px; }
+        .event-filter { color: var(--muted); font-size: 0.8rem; font-weight: 650; }
+        .event-filter select { margin-left: 6px; border: 1px solid var(--border); border-radius: 6px; padding: 6px 8px; color: var(--text); background: white; font: inherit; }
 
         @media (max-width: 900px) {
             .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -151,6 +155,8 @@
 
 <main class="container">
     <section class="metrics" aria-label="Monitoring summary">
+        <article class="metric"><span class="metric-label">Rule-based events</span><strong class="metric-value" id="rule-events">&mdash;</strong><span class="metric-detail">All persisted rule detections</span></article>
+        <article class="metric"><span class="metric-label">ML anomalies</span><strong class="metric-value" id="ml-events">&mdash;</strong><span class="metric-detail">Behavioral alerts; not calibrated probabilities</span></article>
         <article class="metric"><span class="metric-label">Total requests</span><strong class="metric-value" id="total-requests">—</strong><span class="metric-detail">All persisted records</span></article>
         <article class="metric"><span class="metric-label">Requests / 24h</span><strong class="metric-value" id="recent-requests">—</strong><span class="metric-detail">Rolling 24-hour period</span></article>
         <article class="metric"><span class="metric-label">Errors / 24h</span><strong class="metric-value" id="recent-errors">—</strong><span class="metric-detail">HTTP status 400 or above</span></article>
@@ -180,13 +186,19 @@
 
     <section class="panel" aria-labelledby="events-title">
         <div class="section-heading">
-            <div><h2 id="events-title">Detected security events</h2><p class="section-note">Rule-based detections; events do not automatically block traffic</p></div>
+            <div><h2 id="events-title">Detected security events</h2><p class="section-note">Rule-based and ML detections may describe overlapping traffic; events do not automatically block traffic</p></div>
+            <label class="event-filter" for="event-filter">Show
+                <select id="event-filter">
+                    <option value="ALL">All detections</option>
+                    <option value="ML_BEHAVIORAL_ANOMALY">ML behavioral anomalies</option>
+                </select>
+            </label>
             <span class="badge risk-medium">Risk review</span>
         </div>
         <div class="table-wrap">
             <table>
-                <thead><tr><th>Time</th><th>Type</th><th>Risk</th><th>Client IP</th><th>Detection reason</th><th>Observed</th></tr></thead>
-                <tbody id="event-rows"><tr class="state-row"><td colspan="6">Loading events…</td></tr></tbody>
+                <thead><tr><th>Time</th><th>Source</th><th>Type</th><th>Risk</th><th>Client IP</th><th>Detection reason</th><th>Evidence and ML details</th></tr></thead>
+                <tbody id="event-rows"><tr class="state-row"><td colspan="7">Loading events…</td></tr></tbody>
             </table>
         </div>
         <div class="pagination">
@@ -201,7 +213,7 @@
     "use strict";
 
     const pageSize = 15;
-    const state = { requestsPage: 0, eventsPage: 0, refreshing: false };
+    const state = { requestsPage: 0, eventsPage: 0, eventFilter: "ALL", refreshing: false };
     const byId = (id) => document.getElementById(id);
     const numberFormat = new Intl.NumberFormat();
     const dateFormat = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "medium" });
@@ -272,6 +284,31 @@
         return `${item.observedRequestCount} ${label}`;
     }
 
+    function detectionSourceText(item) {
+        return item.detectionSource === "MACHINE_LEARNING" ? "Machine learning" : "Rule-based";
+    }
+
+    function eventTypeText(item) {
+        return item.eventType === "ML_BEHAVIORAL_ANOMALY"
+            ? "ML behavioral anomaly"
+            : item.eventType.replaceAll("_", " ");
+    }
+
+    function mlDetailsText(item) {
+        if (item.detectionSource !== "MACHINE_LEARNING") return evidenceText(item);
+        const model = [item.modelName, item.modelVersion].filter(Boolean).join(" ") || "model metadata unavailable";
+        const score = Number.isFinite(Number(item.anomalyScore))
+            ? Number(item.anomalyScore).toFixed(6)
+            : "unavailable";
+        const threshold = Number.isFinite(Number(item.decisionThreshold))
+            ? Number(item.decisionThreshold).toFixed(6)
+            : "unavailable";
+        const window = item.windowStart && item.windowEnd
+            ? `${formatDate(item.windowStart)} – ${formatDate(item.windowEnd)}`
+            : "window metadata unavailable";
+        return `Model ${model}; anomaly score ${score} (not a calibrated probability); threshold ${threshold}; window ${window}`;
+    }
+
     async function loadSummary() {
         const summary = await getJson("/api/monitoring/summary");
         setText("total-requests", numberFormat.format(summary.totalRequests));
@@ -279,6 +316,8 @@
         setText("recent-errors", numberFormat.format(summary.errorsLast24Hours));
         setText("total-events", numberFormat.format(summary.totalSecurityEvents));
         setText("recent-events", numberFormat.format(summary.securityEventsLast24Hours));
+        setText("rule-events", numberFormat.format(summary.totalRuleBasedEvents));
+        setText("ml-events", numberFormat.format(summary.totalMlBehavioralAnomalies));
         return summary.generatedAt;
     }
 
@@ -308,24 +347,27 @@
 
     async function loadEvents() {
         const rows = byId("event-rows");
-        stateRow(rows, 6, "Loading events…");
+        stateRow(rows, 7, "Loading events…");
         try {
-            const data = await getJson(`/api/monitoring/events?page=${state.eventsPage}&size=${pageSize}`);
+            const params = new URLSearchParams({ page: state.eventsPage, size: pageSize });
+            if (state.eventFilter !== "ALL") params.set("eventType", state.eventFilter);
+            const data = await getJson(`/api/monitoring/events?${params.toString()}`);
             rows.replaceChildren();
-            if (data.content.length === 0) stateRow(rows, 6, "No security events have been detected.");
+            if (data.content.length === 0) stateRow(rows, 7, "No security events have been detected.");
             data.content.forEach((item) => {
                 const row = document.createElement("tr");
                 cell(row, formatDate(item.occurredAt));
-                cell(row, item.eventType.replaceAll("_", " "));
+                badgeCell(row, detectionSourceText(item), item.detectionSource === "MACHINE_LEARNING" ? "source-ml" : "source-rule");
+                cell(row, eventTypeText(item));
                 badgeCell(row, item.riskLevel, `risk-${item.riskLevel.toLowerCase()}`);
                 cell(row, item.clientIp, "mono");
                 cell(row, item.detectionReason, "reason");
-                cell(row, evidenceText(item));
+                cell(row, mlDetailsText(item), "reason");
                 rows.appendChild(row);
             });
             updatePagination("events", data);
         } catch (error) {
-            stateRow(rows, 6, error.message, true);
+            stateRow(rows, 7, error.message, true);
             throw error;
         }
     }
@@ -355,6 +397,11 @@
     }
 
     byId("refresh").addEventListener("click", () => refreshAll(true));
+    byId("event-filter").addEventListener("change", async (event) => {
+        state.eventFilter = event.target.value;
+        state.eventsPage = 0;
+        await loadEvents().catch(() => {});
+    });
     byId("requests-prev").addEventListener("click", async () => { state.requestsPage--; await loadRequests().catch(() => {}); });
     byId("requests-next").addEventListener("click", async () => { state.requestsPage++; await loadRequests().catch(() => {}); });
     byId("events-prev").addEventListener("click", async () => { state.eventsPage--; await loadEvents().catch(() => {}); });
